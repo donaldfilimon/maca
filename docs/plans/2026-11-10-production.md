@@ -8,6 +8,13 @@ cargo-deny step in check.sh and a cargo-deny job in ci.yml) and item 4 (cask,
 version and project-prefix tests); Phase 3 item 1 (named versions on brew,
 winget and custom).
 
+> **Superseded (2026-12-09):** the "Still open" paragraph below is history.
+> Phase 3 items 2-4 (dmg/pkg casks, taps, hermetic builds) have since been
+> implemented, and the Phase 4 release matrix and Phase 5 workflow items have
+> been written but never run. The doc drift table was reconciled in README.md,
+> AGENTS.md and CLAUDE.md on 2026-12-09. What remains open is tracked in
+> [2026-12-09-remaining.md](2026-12-09-remaining.md).
+
 **Still open:** Phase 3 items 2-4 (dmg/pkg casks, taps, hermetic builds),
 Phase 4 (push, release.yml extensions, install script, tag and self-update
 evidence) and Phase 5. Phase 2 items 2-3 (cross-check, unwrap review) and the

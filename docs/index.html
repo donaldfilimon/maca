@@ -721,7 +721,9 @@
                                 >
                                     Catalogs from one binary
                                 </th>
-                                <td class="px-4 py-3 text-emerald-300">five</td>
+                                <td class="px-4 py-3 text-emerald-300">
+                                    five, plus third-party taps
+                                </td>
                                 <td class="px-4 py-3">one</td>
                                 <td class="px-4 py-3">one</td>
                                 <td class="px-4 py-3">one</td>
@@ -752,8 +754,8 @@
                                     Reproducible environment
                                 </th>
                                 <td class="px-4 py-3">
-                                    fetched from GitHub and Aqua; checked
-                                    everywhere
+                                    fetched where the catalog serves the
+                                    version; checked otherwise
                                 </td>
                                 <td class="px-4 py-3">Brewfile</td>
                                 <td class="px-4 py-3">no</td>
@@ -775,8 +777,9 @@
                         On the way
                     </div>
                     <p class="text-sm text-slate-400 mb-4">
-                        The gaps against the specialists are features in
-                        progress, not reasons to pick something else.
+                        The gaps against the specialists were features in
+                        progress. Most have landed; the caveats are in the
+                        README's Limits.
                     </p>
                     <ul class="space-y-2 text-sm text-slate-400">
                         <li>
@@ -797,10 +800,11 @@
                                 >Per-directory versions.</span
                             >
                             asdf and mise switch versions per project. A
-                            <span class="font-mono">maca.toml</span> already
-                            scopes the prefix and cellar to a directory tree;
-                            switching versions per directory over one shared
-                            cellar is the part still being finished.
+                            <span class="font-mono">maca.toml</span> scopes
+                            the prefix and cellar to a directory tree, and the
+                            ledger is per prefix, so two prefixes can hold
+                            different versions of one package, even over one
+                            shared cellar.
                         </li>
                         <li>
                             <span class="text-slate-200"
@@ -808,17 +812,36 @@
                             >
                             <span class="text-slate-200">Casks.</span>
                             Zip and tar casks install from the Homebrew cask
-                            API, checksummed, with the app left in the cellar
-                            rather than copied into /Applications. Disk images
-                            and installer packages are refused. Taps and
-                            services remain.
+                            API, checksummed. On macOS, disk images and
+                            installer packages are unpacked too (the installer
+                            never runs), and
+                            <span class="font-mono">--link-apps</span> links
+                            the app into ~/Applications, never /Applications.
+                            <span class="text-slate-200">Taps.</span>
+                            <span class="font-mono">maca tap add owner/repo</span>
+                            then
+                            <span class="font-mono">maca install owner/repo/formula</span>;
+                            formulae are read with a restricted parser, not
+                            run as Ruby. Bottle text files with Homebrew
+                            placeholders are rewritten too.
                         </li>
                         <li>
                             <span class="text-slate-200">Hermetic builds.</span>
                             A source build inherits only its search path,
                             locale, and temporary directory. Tokens and anything
-                            else in the caller's environment are dropped. A Nix
-                            sandbox is still the longer piece.
+                            else in the caller's environment are dropped. On
+                            macOS it also runs under a
+                            <span class="font-mono">sandbox-exec</span>
+                            profile (<span class="font-mono">--sandbox
+                            off|confined|strict</span>); that tool is
+                            deprecated by Apple, and this is a write
+                            confinement, not a Nix sandbox.
+                        </li>
+                        <li>
+                            <span class="text-slate-200">Services.</span>
+                            <span class="font-mono">maca services</span> is a
+                            non-goal for now: it needs launchd and systemd
+                            integration that cannot be verified here.
                         </li>
                         <li>
                             <span class="text-slate-200"
@@ -1240,10 +1263,13 @@ cargo install --git https://github.com/donaldfilimon/maca</pre>
                 Honest scope
             </div>
             <p class="max-w-2xl mx-auto text-sm text-slate-400">
-                Windows installer execution and self-update against a published
-                release are implemented but not yet exercised on Windows or
-                against a real published release (no hardware / no tags yet).
-                Full details are in the
+                Windows installer execution and self-update are implemented
+                but not yet exercised on Windows. The release, Windows and
+                nightly CI workflows are written but have never run (GitHub
+                Actions is billing-locked). Sandboxing, disk-image and
+                package casks are macOS only and tested against images the
+                tests build themselves; the tap reader handles a subset of
+                the formula DSL. Full details are in the
                 <a
                     href="https://github.com/donaldfilimon/maca#readme"
                     class="text-emerald-400 hover:underline"

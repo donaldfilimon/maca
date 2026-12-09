@@ -49,6 +49,12 @@ code defect); the script now installs `make`.
 
 ## Still open
 
+> **Superseded (2026-12-09):** the list below is the historical record as of
+> this tranche. Casks (`.dmg`, `.pkg`, `--link-apps`), taps, the build
+> sandbox, the per-prefix ledger, bottle text-file relocation and the wider
+> release matrix have since been written; what is still open now lives in
+> [2026-12-09-remaining.md](2026-12-09-remaining.md).
+
 Needs GitHub Actions (billing): any CI or Release run; extending the release
 matrix (Intel macOS, arm64 Linux, a Windows `.zip`); `cargo deny` on a runner.
 

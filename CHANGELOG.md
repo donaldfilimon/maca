@@ -6,6 +6,63 @@ All notable changes to maca are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Third-party Homebrew taps: `maca tap add owner/repo [--url <base>]`,
+  `tap list`, `tap remove`, and installs as `owner/repo/formula` (recorded as
+  `owner--repo--formula`, backend `tap`). Formulae are read with a restricted
+  line-based parser (the declarative DSL subset and `bottle do`), never run as
+  Ruby. A formula that uses interpolated urls, conditional `depends_on`,
+  dependencies on other taps or a `ghcr.io` bottle root is refused; a source
+  build is refused for `resource`, `patch`, `stable`, `on_*` blocks or a
+  missing `sha256`. `upgrade` and search cover taps.
+- `.dmg` and `.pkg` casks on macOS. A disk image is attached read-only with
+  `hdiutil`, copied with `ditto` and detached; a package is expanded with
+  `pkgutil --expand-full` and only its payload is kept under
+  `<keg>/payload/<component>/`. The installer never runs. Other platforms
+  still refuse them before download.
+- `maca install --link-apps` links a cask's `.app` bundles into the apps
+  directory (`MACA_APPS_DIR`, then `apps_dir` in `config.toml`, then
+  `~/Applications`; never `/Applications`). An existing link follows an
+  upgrade to the new version, and `remove` and snapshot restore clean links up.
+- Source-build sandbox: global `--sandbox off|confined|strict` (also
+  `MACA_SANDBOX` and `sandbox` in `config.toml`), default `confined`. On macOS
+  it runs build commands under `sandbox-exec`: writes only to the source tree,
+  the keg, a private temp dir and tool caches; `strict` also denies the network,
+  uses a private `HOME`, and refuses Cargo and Python builds. Elsewhere
+  `confined` only gives a private `TMPDIR` and `strict` is refused.
+- `maca custom add --needs-network` marks a build that fetches something, so
+  `--sandbox strict` refuses it.
+- Release workflow for five targets (Linux x86_64 and arm64, macOS arm64 and
+  Intel, Windows `.zip` via `scripts/package-release.ps1`) with an aggregate
+  `SHA256SUMS`, a `windows-live` CI job, and a nightly `smoke.yml`. **Written
+  but never run**: GitHub Actions has been billing-locked.
+
+### Changed
+- The install ledger is per prefix: a record is identified by (package name,
+  prefix). Two prefixes can hold different versions of one package, including
+  prefixes that share a cellar (`MACA_CELLAR`); a shared keg is deleted only
+  when its last record is removed. `list`, `outdated`, `why`, `info`, `pin`,
+  `upgrade`, `sync`, `lock`, snapshots and the TUI are scoped to the current
+  prefix. Records written by earlier versions have no prefix and are scoped by
+  the cellar that holds their keg.
+- The refusal to install a package into a second prefix is gone.
+- `--backend auto` treats a three-part `owner/repo/formula` as a tap formula
+  and includes registered taps in search.
+- The documentation describes per-directory versions, taps, hermetic builds,
+  and `.dmg`/`.pkg` casks as implemented, and lists their limits.
+
+### Fixed
+- `Cargo.lock` no longer carries advisories or yanked releases found since
+  alpha.2: `url` 2.5.9, `serde_json` 1.0.157, `serde`/`serde_core`/`serde_derive`
+  1.0.230, `pin-project-lite` 0.2.19. `cargo deny check` is clean again.
+- The three install fan-outs no longer panic when their queue is closed; they
+  return an error. `maca doctor` reports the source-build sandbox.
+- Text files in Homebrew bottles that name `@@HOMEBREW_PREFIX@@`,
+  `@@HOMEBREW_CELLAR@@`, `@@HOMEBREW_REPOSITORY@@` or `@@HOMEBREW_LIBRARY@@`
+  (`.pc`, scripts, `.cmake`, `.la`) are rewritten. Only plain-text files up to
+  8 MiB are touched, atomically with their mode kept, and symlinks are skipped;
+  a prefix with whitespace is refused when a file needs it.
+
 ## [0.1.0-alpha.2] - 2026-11-10
 
 ### Added

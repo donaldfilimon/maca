@@ -35,6 +35,11 @@ prefixes, and isolate source builds from the caller's environment.
 
 ## Still open
 
+> **Superseded (2026-12-09):** the per-prefix ledger below has since been
+> written (commit `d12b157`). The current open list is
+> [2026-12-09-remaining.md](2026-12-09-remaining.md). The original text is
+> kept as history.
+
 - The ledger holds one record per package name for a data dir, so two
   prefixes cannot hold different versions of the same package. Per-directory
   version switching needs a per-prefix ledger.

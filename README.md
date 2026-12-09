@@ -23,10 +23,13 @@ package manager** (or to `gh` or `aqua`) for catalog or install work:
 | `custom` | Local JSON registry + optional HTTP mirrors                             | `tar.gz`, single binaries, or source trees with build steps                                                |
 | `github` | GitHub Releases API (`owner/repo` or `owner--repo`)                     | Host-matching `.tar.gz`, `.zip`, or a raw binary. `MACA_GITHUB_API` overrides the API origin               |
 | `aqua`   | aqua standard registry (`name/name`, `name--name`, or `aqua:name/name`) | `github_release` assets and concrete `http` URLs. `MACA_AQUA_INDEX` and `MACA_AQUA_RAW` override the index |
+| `tap`    | Third-party Homebrew taps (`owner/repo/formula`), read with a restricted Ruby formula parser | Bottles, or source builds of simple formulae. Registered with `maca tap add`; see [Taps](#taps) |
 
-`--backend auto` (the default) searches custom → brew → winget → github → aqua.
-Install uses the first of custom, brew, then a `owner/repo` or `aqua:` spec,
-then winget. Select a source by name with `--backend github` or `--backend aqua`.
+`--backend auto` (the default) searches custom, brew, winget, github, aqua and
+any registered taps at once and ranks the merged result. Install treats a
+three-part `owner/repo/formula` as a tap formula; otherwise it uses the first
+of custom, brew, then an `owner/repo` or `aqua:` spec, then winget. Select a
+source by name with `--backend github`, `--backend aqua` or `--backend tap`.
 
 ## Why maca
 
@@ -41,7 +44,7 @@ you install a package manager for each of them first.
 | Catalogs from one binary                    | five, and growing                              | one                                 | one            | one                     | one, from source descriptions           |
 | A failed install puts the machine back      | automatic snapshot and rollback                | no                                  | no             | no                      | the store waits for a generation switch |
 | Two installs at once stay consistent        | exclusive prefix lock                          | no                                  | no             | no                      | builds are isolated                     |
-| An environment you can hand to someone else | fetched for GitHub and Aqua, checked otherwise | `Brewfile`                          | no             | version-pinned registry | fully hermetic                          |
+| An environment you can hand to someone else | fetched where the catalog serves the version, checked otherwise | `Brewfile`                          | no             | version-pinned registry | fully hermetic                          |
 
 **Five catalogs, zero extra tools.** Homebrew formula JSON, the winget catalog,
 GitHub Releases, the Aqua registry, and a local registry are HTTP APIs maca
@@ -64,14 +67,14 @@ is left alone and reported instead of replaced.
 **An environment you can commit.** Groups name a set of packages. Pins hold one
 at the version you installed. `maca.lock.json` records the whole prefix, and
 `maca sync` installs exactly what it names — and rolls back if the version it
-gets is not the one the lock recorded. That is a declared environment today,
-and fetching a specific older artifact (the way Nix and aqua already can) is the
-piece being added on top of it, not a different design.
+gets is not the one the lock recorded. A locked version is fetched where the
+catalog still serves it (see below) and refused where it does not; source
+builds are sandboxed, but this is not Nix-style hermeticity.
 
 ### On the way
 
-The gaps against the specialists are features in progress, not reasons to pick
-something else.
+The gaps against the specialists were features in progress. Most have landed;
+each one's caveats are in [Limits](#limits-honest-scope).
 
 - **Pinned versions, fetched where the catalog can serve them.** `--version`,
   a group version, and a lockfile version fetch that release instead of the
@@ -85,17 +88,27 @@ something else.
 - **Per-directory versions.** asdf and mise switch language versions per
   project. A `maca.toml` in a directory (or any parent) scopes the prefix, and
   optionally the cellar, for every command run below it; see
-  [Project files](#project-files). Switching versions per directory on top of
-  one shared cellar is not finished: the ledger still records one install per
-  package per data dir (see [Limits](#limits-honest-scope)).
+  [Project files](#project-files). The ledger records packages per prefix, so
+  two prefixes can hold different versions of one package, including prefixes
+  that share one cellar.
 - **Casks.** Zip and tar casks install from the Homebrew cask API
   (`maca install cask:<token>`), checksummed, with their binaries linked and
-  the app bundle left in the cellar rather than copied into `/Applications`.
-  Disk images and installer packages are refused. Taps and services remain.
+  the app bundle left in the cellar. On macOS, disk images (`.dmg`) and
+  installer packages (`.pkg`) are unpacked too, and `--link-apps` links the
+  `.app` bundles into `~/Applications`; see [Casks](#casks).
+- **Taps.** `maca tap add owner/repo` registers a third-party Homebrew tap and
+  `maca install owner/repo/formula` installs from it; see [Taps](#taps).
+- **Bottle text files.** `@@HOMEBREW_*@@` placeholders in the text files of a
+  bottle (`.pc`, scripts, `.cmake`, `.la`) are rewritten, as `mach_o` and `elf`
+  already did for compiled files.
 - **Hermetic builds.** A source build inherits only its search path, locale,
   and temporary directory. Tokens, `CFLAGS`, and anything else in the caller's
-  environment are dropped, and `SOURCE_DATE_EPOCH` is fixed. A sandbox in the
-  Nix sense is still the longer piece.
+  environment are dropped, and `SOURCE_DATE_EPOCH` is fixed. On macOS the build
+  also runs under a `sandbox-exec` profile; see
+  [Source builds](#source-builds). It is a write-confinement sandbox, not a Nix
+  one.
+- **Services are a non-goal for now.** `maca services` needs launchd and
+  systemd integration that cannot be verified here, so it is deferred past 1.0.
 - **Windows installs, not just Windows plans.** The winget catalog, manifest
   resolution, checksum verification, and dry-run plans run today. The installer
   launch path is written and compile-gated to Windows, and is waiting on a
@@ -115,7 +128,9 @@ curl -fsSL https://raw.githubusercontent.com/donaldfilimon/maca/main/scripts/ins
 Or by hand, from a release archive (macOS arm64 and x86_64, Linux arm64 and x86_64; see
 the [releases page](https://github.com/donaldfilimon/maca/releases)). Each
 archive holds the single `maca` binary and has a `.sha256` next to it. The
-Linux archives are built on Ubuntu 24.04 and need glibc 2.39 or newer:
+Linux archives are built on Ubuntu 24.04 and need glibc 2.39 or newer. A
+Windows `.zip` is part of the release workflow but no published release
+carries one yet (see [Limits](#limits-honest-scope)):
 
 ```sh
 triple=aarch64-apple-darwin   # or x86_64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu
@@ -134,7 +149,10 @@ eval "$(./target/release/maca shellenv)"
 
 Override the prefix with `--prefix` or `MACA_PREFIX`. Set `MACA_HOME` to move
 the whole data directory (ledger, pins, snapshots, groups, registry, cache,
-logs and the default prefix) somewhere other than `~/.maca`.
+logs and the default prefix) somewhere other than `~/.maca`. `MACA_APPS_DIR`
+sets where `--link-apps` links `.app` bundles, and `MACA_SANDBOX` (or
+`--sandbox`) sets the source-build sandbox policy; both also have `config.toml`
+keys (`apps_dir`, `sandbox`).
 
 ## Commands
 
@@ -148,8 +166,14 @@ maca info jq
 maca install jq                    # installs dependencies too
 maca install jq tree --jobs 4      # concurrent installs
 maca install owner/repo --backend github --version 14.1.0
-maca install cask:iterm2 --backend brew   # zip/tar casks; disk images are refused
+maca install cask:iterm2 --backend brew   # zip/tar casks; dmg and pkg too on macOS
+maca install cask:rectangle --backend brew --link-apps   # also link the .app into ~/Applications
 maca install jq --build-from-source
+maca --sandbox strict install jq --build-from-source   # off | confined (default) | strict
+maca tap add owner/repo             # a third-party Homebrew tap
+maca tap list
+maca install owner/repo/formula     # installs from that tap
+maca tap remove owner/repo
 maca install code --kind app       # kind: app|plugin|cli|library|other
 maca app install code              # kind-specific aliases
 maca plugin install ...
@@ -191,6 +215,9 @@ maca tui                           # interactive terminal UI
 maca doctor                        # diagnostics: prefix, toolchain, network, symlinks
 maca custom add --name hello --version 1.0.0 \
   --url https://example.com/hello.tar.gz --sha256 <hex>
+maca custom add --name hello --version 1.0.0 --needs-network \
+  --url https://example.com/hello-src.tar.gz --sha256 <hex> \
+  --build-step 'make install PREFIX={{prefix}}'   # refused under --sandbox strict
 maca custom list
 maca custom remove hello
 ```
@@ -233,6 +260,18 @@ install` and before each TUI action (disable
   (`@@HOMEBREW_CELLAR@@`, `@@HOMEBREW_PREFIX@@`) and ad-hoc re-signed with
   `codesign`, so they run on Apple Silicon. These are Apple developer tools,
   not package managers; no `brew` binary is required.
+- **Text-file relocation**: the `@@HOMEBREW_PREFIX@@`, `@@HOMEBREW_CELLAR@@`,
+  `@@HOMEBREW_REPOSITORY@@` and `@@HOMEBREW_LIBRARY@@` tokens in a bottle's
+  text files are replaced too. Only regular files up to 8 MiB with no NUL byte
+  in their first 8 KiB are touched; each is rewritten atomically with its mode
+  kept, and symlinks are skipped. A prefix or cellar path with whitespace is
+  refused when a file needs it.
+- **Source-build sandbox** (default `confined`): see
+  [Source builds](#source-builds).
+- **Casks never run an installer.** A disk image is mounted read-only and
+  detached again, a `.pkg` is expanded and only its payload kept. Nothing is
+  written outside the keg unless `--link-apps` is given, and then only to the
+  apps directory.
 - **Space-free default prefix** (`~/.maca/prefix`) so source build recipes that
   split on whitespace work.
 
@@ -254,6 +293,61 @@ maca custom add --name hello --version 1.0.0 \
 Steps are split with shell-style quoting, so paths with spaces work; `{{prefix}}`
 expands to the install destination.
 
+### Build sandbox
+
+A build runs code from a tarball, so every build step goes through a sandbox
+policy: `--sandbox off|confined|strict`, or `MACA_SANDBOX`, or `sandbox` in
+`config.toml`, in that order. The default is `confined`.
+
+| Policy     | macOS (`sandbox-exec`)                                                                                   | Elsewhere                          |
+| ---------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| `off`      | no confinement                                                                                           | no confinement                     |
+| `confined` | writes only to the source tree, the keg, a private temp dir and `~/.cargo`, `~/.cache`, `~/Library/Caches`; network allowed | a private `TMPDIR` only, no filesystem confinement |
+| `strict`   | `confined`, plus no network and a private `HOME`; Cargo and Python builds and custom entries added with `--needs-network` are refused | refused (it cannot be enforced)    |
+
+If `sandbox-exec` does not work on the machine (for example when maca already
+runs inside a sandbox), `confined` warns and builds unconfined and `strict`
+refuses. See [Limits](#limits-honest-scope).
+
+## Casks
+
+`maca install cask:<token>` (or `--cask`) reads the Homebrew cask API, checks
+the SHA-256, and unpacks into the cellar. Zip and tar archives work on every
+host. On macOS a `.dmg` is attached read-only with `hdiutil`, its visible
+top-level entries are copied into the keg with `ditto`, and it is detached
+again. A `.pkg` is expanded with `pkgutil --expand-full` and only its payload is
+kept, under `<keg>/payload/<component>/`; the installer and its scripts never
+run. Other formats are refused before anything is downloaded, and so are disk
+images and packages on Linux.
+
+`--link-apps` links the keg's `.app` bundles into the apps directory:
+`MACA_APPS_DIR`, then `apps_dir` in `config.toml`, then `~/Applications`. It
+never uses `/Applications`. A link maca did not make is left alone and
+reported. Once a package has been linked, an upgrade keeps the link pointing at
+the new version, and `remove` and a snapshot restore clean it up.
+
+## Taps
+
+```sh
+maca tap add owner/repo                # GitHub repository owner/homebrew-repo
+maca tap add owner/repo --url https://example.com/tap   # another base serving Formula/<name>.rb
+maca install owner/repo/formula
+maca tap list
+maca tap remove owner/repo             # installed packages stay installed
+```
+
+A formula is read, never run: maca does not execute Ruby. A restricted
+line-based parser understands the declarative part of the formula DSL (`desc`,
+`homepage`, `url`, `sha256`, `version`, `revision`, `depends_on`,
+`uses_from_macos`, and the `bottle do` block) and turns it into the shape of
+Homebrew's formula JSON, so the bottle pipeline (checksum, extraction,
+relocation, links, rollback) is shared with `brew`. A package is recorded as
+`owner--repo--formula` with backend `tap`, which is how `upgrade` finds it
+again. Search lists a tap's formulae through the GitHub contents API for taps
+at their default location, and looks up an exact name for any tap. Anything the
+parser cannot express is refused with the construct named, not guessed; the
+list is in [Limits](#limits-honest-scope).
+
 ## Groups, kinds, and lockfiles
 
 - **Kinds** — `app`, `plugin`, `cli`, `library`, `other` — recorded per package
@@ -263,9 +357,10 @@ expands to the install destination.
   different version than the group names.
 - **Lockfiles** — `<prefix>/maca.lock.json` records name, version, backend and
   kind. `maca sync` asks the backend for the locked version. GitHub Releases
-  and Aqua can serve an older release, so they install it. Homebrew, winget and
-  custom entries publish only their current version, so the request is refused
-  when it differs. In every case `sync` **fails, rolling back, if the version
+  and Aqua install that release; Homebrew resolves a versioned formula or its
+  current version, winget an older manifest, and a custom entry its
+  registration history. A catalog that cannot serve the locked version refuses
+  the request. In every case `sync` **fails, rolling back, if the version
   it gets differs from the lock**. Packages already at the locked version are
   skipped. `--prune` runs last and only if every install succeeded.
 - **Pins** — `maca pin <pkg>` holds a package at its installed version:
@@ -294,8 +389,9 @@ change backends, mirrors or the update repository.
 
 ```
 ~/.maca/config.toml                 # optional user config
-~/.maca/installed.json              # install ledger
+~/.maca/installed.json              # install ledger, one record per (package, prefix)
 ~/.maca/custom-registry.json        # custom backend registry
+~/.maca/taps.json                   # registered taps
 ~/.maca/groups/<name>.json          # groups
 ~/.maca/snapshots/<id>/             # snapshots
 ~/.maca/cache/brew-index.json       # cached catalog index (1h TTL)
@@ -304,12 +400,20 @@ change backends, mirrors or the update repository.
 ~/.maca/prefix/opt/<name>           # Homebrew-style keg symlink
 ~/.maca/prefix/bin/<exe>            # symlinks into the cellar
 ~/.maca/prefix/share/...            # symlinks for man pages, info docs, completions
+~/Applications/<name>.app           # only with --link-apps (MACA_APPS_DIR or apps_dir to move)
 ```
+
+The ledger is shared by every prefix under one `MACA_HOME`, but a record names
+the prefix it belongs to. Commands that list or change packages (`list`,
+`outdated`, `why`, `info`, `upgrade`, `sync`, `lock`, snapshots, the TUI) see only
+the current prefix's records. Pins and groups stay per data dir and are keyed
+by package name.
 
 ## TUI
 
 `maca tui` opens a full-screen interface with four tabs. The screen is a list
-plus a detail pane. `?` opens a help overlay.
+plus a detail pane. The Installed tab lists the current prefix's packages.
+`?` opens a help overlay.
 
 | Tab       | Keys                                                                                      |
 | --------- | ----------------------------------------------------------------------------------------- |
@@ -353,9 +457,10 @@ than one is an error), reads at most 256 MiB of it, and fails with a typed
 error if the binary is missing or the archive is corrupt. The `.tar.gz` path
 follows the same rules. The running
 `maca.exe` is replaced by renaming it to a `maca.bak.<timestamp>` backup and
-renaming the new file into place. The repository's release workflow and
-`package-release.sh` produce only `.tar.gz` archives today, so no Windows
-`.zip` asset exists to download yet.
+renaming the new file into place. The repository's `release.yml` and
+`scripts/package-release.ps1` are written to produce this `.zip`, but no
+workflow run has happened, so no published release carries a Windows asset
+yet.
 
 ## Limits (honest scope)
 
@@ -363,10 +468,12 @@ renaming the new file into place. The repository's release workflow and
   host was available to execute MSI/EXE installers. The winget catalog,
   manifest resolution, checksum verification, and `--dry-run` plans are
   verified on macOS; the installer launch path is compile-gated to Windows.
-- **Self-update has run against a real release on macOS arm64 and Linux
-  only.** `self-update --force` replaced a copy of the binary from a published
-  prerelease on both, and an end-to-end test drives the whole path against a
-  loopback server. It has not run on an Intel Mac. `0.1.0-alpha.1` predates
+- **Self-update has run against a real release on macOS arm64, Linux and,
+  under Rosetta, the `x86_64-apple-darwin` build.** `self-update --force`
+  replaced a copy of the binary from a published prerelease on each, and an
+  end-to-end test drives the whole path against a loopback server. The Intel
+  run was emulated on an Apple Silicon Mac; it has not run on Intel hardware.
+  `0.1.0-alpha.1` predates
   the prerelease channel and only looks for a stable release, so it cannot
   update itself; install a later build over it.
 - **Windows self-update has never run on Windows.** The `.zip` extraction and
@@ -379,9 +486,45 @@ renaming the new file into place. The repository's release workflow and
   prefix, as `brew` does. maca uses `patchelf` for that (`apt install
   patchelf`); without it an install of such a bottle is refused and rolled
   back, and `maca doctor` warns. Checked on arm64 Linux (Ubuntu 24.04) with
-  `jq`, `tree`, `fd` and `sqlite`. Text files inside a bottle that mention
-  the placeholders (some `.pc` files and scripts) are not rewritten on either
-  OS.
+  `jq`, `tree`, `fd` and `sqlite`. Text files inside a bottle are rewritten
+  on both OSes (see below); binaries rely on `mach_o` and `elf`.
+- **Text relocation is a token replacement, not a parse.** It rewrites the four
+  `@@HOMEBREW_*@@` tokens in plain-text files up to 8 MiB. A text file larger
+  than that, a file with a NUL in its first 8 KiB, and a symlink are skipped.
+  A prefix or cellar path that contains whitespace is refused when a file
+  needs it. Tokens inside compiled files are only handled by `mach_o` and
+  `elf`. Exercised by an end-to-end test against a loopback server, not
+  against a broad sample of real bottles.
+- **Source-build sandboxing is macOS only and uses a deprecated tool.**
+  `sandbox-exec` is deprecated by Apple; it works on the Mac this was developed
+  on, but Apple can remove it. maca probes it once: if it does not work
+  (for example inside another sandbox) `confined` warns and builds unconfined,
+  and `strict` refuses. On Linux and Windows `confined` only gives the build a
+  private `TMPDIR`, and `strict` is refused. Under `confined` the network is
+  open and `~/.cargo`, `~/.cache` and `~/Library/Caches` are writable. It
+  confines build steps, not what a fetched archive contains. It is not a Nix
+  sandbox.
+- **Disk-image and package casks are macOS only, and unverified against many
+  real casks.** A `.dmg` or `.pkg` cask on Linux is refused before download.
+  The macOS path shells out to `hdiutil`, `ditto` and `pkgutil`, which are
+  system tools, not package managers. It is exercised by tests that build their
+  own disk images and packages (`hdiutil`, `pkgbuild`), not by a survey of real
+  casks: images with a
+  licence agreement, nested packages or unusual layouts may fail, and a `.pkg`
+  payload is stored but its installer scripts are never run, so a cask that
+  depends on them will not be set up as the vendor intends. Only the visible
+  top-level entries of a disk image are copied (symlinks such as the
+  `Applications` alias are skipped). `--link-apps` never writes to
+  `/Applications`.
+- **The tap reader understands a subset of the formula DSL.** It reads the
+  declarative lines and the `bottle do` block, and refuses what it cannot
+  express: interpolated urls, conditional `depends_on`, dependencies on other
+  taps, and bottle roots on `ghcr.io`; a source build is refused for formulae
+  with resources, patches, `stable` blocks, `on_*` blocks, or no `sha256`. A
+  tap formula can ship an older version only if it says so: `--version` must
+  equal what the tap publishes. Tap search lists formulae through the GitHub
+  contents API, which is rate limited, and only for taps at their default
+  location.
 - **Source builds are best-effort.** Autotools, CMake, Meson, Make, Cargo, and
   Python projects are detected; projects with bespoke build systems fail with a
   clear message and a log path.
@@ -392,18 +535,31 @@ renaming the new file into place. The repository's release workflow and
   APFS they are copy-on-write clones (`cp -c`), so they take no extra space
   until files change; elsewhere they are full recursive copies, so a snapshot
   of a large prefix is not free.
-- **One install per package per data dir.** Several prefixes can share one
-  `MACA_HOME`, but a package can be installed in only one of them; installing
-  it into a second prefix is refused. Use a separate `MACA_HOME` per prefix
-  for fully independent installs.
+- **Per-prefix ledger and shared cellars.** One `installed.json` serves every
+  prefix under a `MACA_HOME`; a record is identified by package name and
+  prefix, so two prefixes can hold different versions of one package, also
+  over a shared cellar (`MACA_CELLAR`). A keg shared that way is deleted only
+  when the last record using it is removed. Records written before this
+  change carry no prefix and are assigned by the cellar that holds their keg.
+  Pins and groups are still per data dir and keyed by package name, so a pin
+  made in one prefix applies to a same-named package in another. Covered by
+  unit tests and two end-to-end tests (separate and shared cellar); concurrent
+  processes in two prefixes are covered only by the ledger's file lock, not by
+  a test that runs them.
 - **Older versions only where the catalog serves them.** `--version`, a group
   version and a lockfile version are honoured by GitHub Releases, Aqua,
   Homebrew (versioned formulae), winget (older manifests) and the custom
   registry (registration history). A request no catalog can serve is refused,
   never rounded to a nearby version.
-- **Release archives are built by hand so far.** Pushing a `v<version>` tag
-  runs `.github/workflows/release.yml`, but GitHub Actions has not run a job
-  for this repository yet, so the published archives were built locally:
+- **Release and CI workflows are written but have never run.** Pushing a
+  `v<version>` tag is meant to build five targets (Linux x86_64 and arm64,
+  macOS arm64 and Intel, Windows `.zip`) and an aggregate `SHA256SUMS`;
+  `ci.yml` has a Windows job (`continue-on-error`) for a live winget install and
+  `.zip` self-update, and `smoke.yml` is a nightly live-network install check.
+  GitHub Actions has not run a job for this repository (the account is
+  billing-locked), so none of this, the new runner labels (`ubuntu-24.04-arm`,
+  `macos-15-intel`), `scripts/package-release.ps1` or the Windows asset has
+  been executed. The published archives were built locally:
   `scripts/package-release.sh` for the macOS ones (it cross-builds the other
   macOS architecture, never another OS) and `scripts/linux-vm-check.sh` for
   the Linux ones, which runs `./check.sh` on a clean export inside a Linux VM
