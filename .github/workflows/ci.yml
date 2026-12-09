@@ -45,21 +45,22 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
 
   msrv:
-    # Cargo.toml promises rust-version 1.89 (std::fs::File::lock).
+    # Cargo.toml rust-version is 1.100.1. File::lock has been in std since 1.89.
+    # This job is written with the rest of the workflows and has not run.
     name: Builds on the minimum Rust version
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Rust 1.89
-        uses: dtolnay/rust-toolchain@1.89.0
+      - name: Set up Rust 1.100.1
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Rust Cache
         uses: Swatinem/rust-cache@v2
 
       - name: Build with the locked dependency set
-        run: cargo +1.89.0 build --locked
+        run: cargo +1.100.1 build --locked
 
   windows:
     # check.sh ends with macOS/Linux-specific steps, so Windows runs the

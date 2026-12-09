@@ -15,7 +15,7 @@ eval "$(./target/release/maca shellenv)"
 ## Development workflow
 
 - Run `./check.sh` before every push or PR. It enforces formatting, linting, tests, a release build, and `maca doctor`. It also runs `cargo deny check` when cargo-deny is installed (`cargo install cargo-deny`); CI always runs it.
-- CI also builds on Rust 1.89.0, the declared minimum (MSRV), so avoid newer std APIs.
+- CI also builds on Rust 1.100.1, the declared minimum (MSRV). `std::fs::File::lock` has been stable since 1.89.
 - Run `./scripts/cross-check.sh` (clippy `-D warnings` for Linux and Windows, needs zig) before pushing platform-gated changes.
 - Use `RUST_LOG=debug cargo run -- <command>` for tracing during development.
 - Prefer small, focused changes.

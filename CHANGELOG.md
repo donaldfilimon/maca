@@ -38,6 +38,11 @@ All notable changes to maca are recorded here. The format follows
   but never run**: GitHub Actions has been billing-locked.
 
 ### Changed
+- Minimum supported Rust is 1.100.1, the stable release current on 2026-11-25.
+  `std::fs::File::lock` has been available since 1.89.
+- `maca tui` draws a full-screen console: masthead, numbered tabs, a list, an
+  inspector, and a keycap footer. The key map, confirmation overlays, and the
+  upgrade lock order are unchanged.
 - The install ledger is per prefix: a record is identified by (package name,
   prefix). Two prefixes can hold different versions of one package, including
   prefixes that share a cellar (`MACA_CELLAR`); a shared keg is deleted only

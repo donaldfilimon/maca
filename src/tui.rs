@@ -1,9 +1,9 @@
 //! Interactive terminal UI (`maca tui`).
 //!
-//! Tabs: **Installed**, **Search**, **Groups**, **Snapshots**.
-//! The body is a list plus a detail pane. `?` opens help. Remove and snapshot
-//! restore ask for confirmation; while that overlay or the help overlay is
-//! open, `q` does not quit.
+//! The screen is a full-screen console: a masthead, numbered tabs, a list, and
+//! an inspector. Tabs: **Installed**, **Search**, **Groups**, **Snapshots**.
+//! `?` opens help. Remove and snapshot restore ask for confirmation; while
+//! that overlay or the help overlay is open, `q` does not quit.
 //!
 //! Keys:
 //! - `1`..`4` switch tab, `q` / `Ctrl-C` quit
@@ -32,7 +32,10 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, Fill, HighlightSpacing, List, ListItem, ListState, Padding,
+    Paragraph, Tabs, Wrap,
+};
 use tokio::sync::mpsc;
 
 use crate::Result;
@@ -610,27 +613,29 @@ async fn install_group(prefix: &std::path::Path, group: &Group, status: &mut Str
     };
 }
 
+const INK: Color = Color::Rgb(10, 14, 16);
+const PANEL: Color = Color::Rgb(18, 26, 30);
+const LINE: Color = Color::Rgb(58, 82, 74);
+const AMBER: Color = Color::Rgb(232, 168, 74);
+const MINT: Color = Color::Rgb(125, 206, 160);
+const CLAY: Color = Color::Rgb(212, 120, 90);
+const FOG: Color = Color::Rgb(154, 167, 162);
+const PAPER: Color = Color::Rgb(231, 239, 233);
+const SELECT: Color = Color::Rgb(46, 74, 64);
+
 fn draw(f: &mut ratatui::Frame, app: &App) {
+    f.render_widget(Fill::new(" ").style(Style::new().bg(INK)), f.area());
+    let area = frame_area(f.area());
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Min(3),
-            Constraint::Length(3),
+            Constraint::Length(4),
         ])
-        .split(f.area());
+        .split(area);
 
-    let titles: Vec<Line> = Tab::ALL.iter().map(|t| Line::from(t.title())).collect();
-    let tabs = Tabs::new(titles)
-        .select(Tab::ALL.iter().position(|t| *t == app.tab).unwrap_or(0))
-        .block(Block::default().borders(Borders::ALL).title(" maca "))
-        .highlight_style(
-            Style::default()
-                .add_modifier(Modifier::BOLD)
-                .fg(Color::Cyan),
-        );
-    f.render_widget(tabs, chunks[0]);
-
+    draw_header(f, app, chunks[0]);
     let (list_area, detail_area) = list_and_detail(chunks[1]);
     match app.tab {
         Tab::Installed => draw_installed(f, app, list_area),
@@ -639,38 +644,197 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
         Tab::Snapshots => draw_snapshots(f, app, list_area),
     }
     draw_detail(f, app, detail_area);
-
-    let help = match app.tab {
-        Tab::Installed => "j/k move · f kind · p pin · u upgrade · r remove · s snapshot · ? help",
-        Tab::Search => "/ edit query · Enter search · i install · j/k move · ? help",
-        Tab::Groups => "↑/↓ move · g install group · ? help",
-        Tab::Snapshots => "↑/↓ move · z restore · ? help",
-    };
-    let status = Paragraph::new(Line::from(vec![
-        Span::styled(
-            format!(" {}", app.status),
-            Style::default().fg(status_color(&app.status)),
-        ),
-        Span::raw("  ·  "),
-        Span::styled(help, Style::default().fg(Color::DarkGray)),
-    ]))
-    .block(Block::default().borders(Borders::ALL));
-    f.render_widget(status, chunks[2]);
+    draw_footer(f, app, chunks[2]);
 
     if app.overlay != Overlay::None {
         draw_overlay(f, app);
     }
-
     if app.input_mode {
-        let popup = centered_rect(60, 3, f.area());
-        f.render_widget(Clear, popup);
-        let input = Paragraph::new(app.search_input.as_str()).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" search (Enter to run, Esc to cancel) "),
-        );
-        f.render_widget(input, popup);
+        draw_query(f, app);
     }
+}
+
+fn frame_area(area: Rect) -> Rect {
+    if area.width < 48 || area.height < 16 {
+        return area;
+    }
+    Rect {
+        x: area.x + 1,
+        y: area.y + 1,
+        width: area.width - 2,
+        height: area.height - 2,
+    }
+}
+
+fn shell() -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(LINE))
+        .style(Style::new().bg(PANEL).fg(PAPER))
+        .padding(Padding::horizontal(1))
+}
+
+fn panel(title: &str) -> Block<'static> {
+    shell()
+        .title(format!(" {title} "))
+        .title_style(Style::new().fg(AMBER).add_modifier(Modifier::BOLD))
+}
+
+fn on_panel(text: impl Into<String>, color: Color) -> Span<'static> {
+    Span::styled(text.into(), Style::new().fg(color).bg(PANEL))
+}
+
+fn on_panel_bold(text: impl Into<String>, color: Color) -> Span<'static> {
+    Span::styled(
+        text.into(),
+        Style::new()
+            .fg(color)
+            .bg(PANEL)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn draw_header(f: &mut ratatui::Frame, app: &App, area: Rect) {
+    let block = panel("maca");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+    f.render_widget(Paragraph::new(masthead(app, rows[0].width)), rows[0]);
+    let titles: Vec<Line> = Tab::ALL
+        .iter()
+        .map(|tab| tab_label(*tab, *tab == app.tab))
+        .collect();
+    let tabs = Tabs::new(titles)
+        .select(Tab::ALL.iter().position(|tab| *tab == app.tab).unwrap_or(0))
+        .highlight_style(Style::new())
+        .divider(on_panel("  ", LINE))
+        .style(Style::new().bg(PANEL).fg(FOG));
+    f.render_widget(tabs, rows[1]);
+}
+
+fn masthead(app: &App, width: u16) -> Line<'static> {
+    let version = env!("CARGO_PKG_VERSION");
+    let pinned = app
+        .installed
+        .iter()
+        .filter(|record| {
+            app.pins
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(&record.name))
+        })
+        .count();
+    let left = format!("maca  {version}");
+    let right = format!(
+        "{} installed   {} pinned   {}",
+        app.installed.len(),
+        pinned,
+        short_path(&app.prefix, 28)
+    );
+    let width = usize::from(width);
+    let gap = width.saturating_sub(left.chars().count() + right.chars().count());
+    let right = if gap == 0 {
+        fit(
+            &right,
+            width.saturating_sub(left.chars().count()).saturating_sub(1),
+        )
+    } else {
+        right
+    };
+    Line::from(vec![
+        on_panel_bold(left, AMBER),
+        on_panel(" ".repeat(gap.max(1)), FOG),
+        on_panel(right, FOG),
+    ])
+}
+
+fn tab_label(tab: Tab, selected: bool) -> Line<'static> {
+    let index = match tab {
+        Tab::Installed => "1",
+        Tab::Search => "2",
+        Tab::Groups => "3",
+        Tab::Snapshots => "4",
+    };
+    let chip = if selected { AMBER } else { LINE };
+    let name = if selected {
+        on_panel_bold(format!(" {} ", tab.title()), AMBER)
+    } else {
+        on_panel(format!(" {} ", tab.title()), FOG)
+    };
+    Line::from(vec![
+        Span::styled(
+            format!(" {index} "),
+            Style::new().fg(INK).bg(chip).add_modifier(Modifier::BOLD),
+        ),
+        name,
+    ])
+}
+
+fn draw_footer(f: &mut ratatui::Frame, app: &App, area: Rect) {
+    let color = status_color(&app.status);
+    let lines = vec![
+        Line::from(vec![
+            on_panel_bold("● ", color),
+            on_panel(app.status.clone(), color),
+        ]),
+        Line::from(keycaps(footer_hints(app.tab))),
+    ];
+    f.render_widget(Paragraph::new(lines).block(shell()), area);
+}
+
+fn footer_hints(tab: Tab) -> &'static [(&'static str, &'static str)] {
+    match tab {
+        Tab::Installed => &[
+            ("j/k", "move"),
+            ("f", "kind"),
+            ("p", "pin"),
+            ("u", "upgrade"),
+            ("r", "remove"),
+            ("s", "snapshot"),
+            ("?", "help"),
+        ],
+        Tab::Search => &[
+            ("/", "query"),
+            ("enter", "search"),
+            ("i", "install"),
+            ("j/k", "move"),
+            ("?", "help"),
+        ],
+        Tab::Groups => &[("j/k", "move"), ("g", "install"), ("?", "help")],
+        Tab::Snapshots => &[("j/k", "move"), ("z", "restore"), ("?", "help")],
+    }
+}
+
+fn keycaps(hints: &[(&str, &str)]) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (index, (key, label)) in hints.iter().enumerate() {
+        if index > 0 {
+            spans.push(on_panel("  ", FOG));
+        }
+        spans.push(Span::styled(
+            format!(" {key} "),
+            Style::new().fg(INK).bg(AMBER).add_modifier(Modifier::BOLD),
+        ));
+        spans.push(on_panel(format!(" {label}"), FOG));
+    }
+    spans
+}
+
+fn draw_query(f: &mut ratatui::Frame, app: &App) {
+    let area = centered_rect(62, 5, f.area());
+    f.render_widget(Clear, area);
+    let lines = vec![
+        Line::from(on_panel_bold(format!("❯ {}", app.search_input), PAPER)),
+        Line::from(on_panel("enter runs    esc cancels", FOG)),
+    ];
+    let block = panel("search").border_style(Style::new().fg(AMBER));
+    f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn list_and_detail(area: Rect) -> (Rect, Rect) {
@@ -696,109 +860,193 @@ fn status_color(status: &str) -> Color {
         || lower.contains("unreadable")
         || lower.contains("busy")
     {
-        Color::Red
+        CLAY
     } else if lower.contains("searching") {
-        Color::Yellow
+        AMBER
     } else {
-        Color::Green
+        MINT
     }
 }
 
 fn draw_detail(f: &mut ratatui::Frame, app: &App, area: Rect) {
-    let body = match app.tab {
-        Tab::Installed => app.selected_installed().map(|r| {
-            let pinned = app.pins.keys().any(|k| k.eq_ignore_ascii_case(&r.name));
-            format!(
-                "{}\nversion {}\nbackend {}\nkind {}\npinned {}\n{}",
-                r.name,
-                r.version,
-                r.backend,
-                r.kind.as_str(),
-                if pinned { "yes" } else { "no" },
-                r.cellar.display()
-            )
-        }),
-        Tab::Search => app.selected_search().map(|p| {
-            format!(
-                "{}\nversion {}\nbackend {}\n{}\n{}",
-                p.name, p.version, p.backend, p.homepage, p.description
-            )
-        }),
-        Tab::Groups => app.selected_group().map(|g| {
-            let members: Vec<String> = g
-                .packages
-                .iter()
-                .map(|e| match &e.version {
-                    Some(v) => format!("{} {v}", e.name),
-                    None => e.name.clone(),
-                })
-                .collect();
-            format!(
-                "{}\n{}\n{}",
-                g.name,
-                g.description,
-                if members.is_empty() {
-                    "no members".into()
-                } else {
-                    members.join("\n")
-                }
-            )
-        }),
-        Tab::Snapshots => app.snapshot_state.selected().map(|i| {
-            let snap = &app.snapshots[i];
-            let mut text = format!(
-                "{}\n{}\n{} packages",
-                snap.id,
-                snap.reason,
-                snap.packages.len()
-            );
-            if let Some(older) = app.snapshots.get(i + 1) {
-                text.push('\n');
-                text.push_str(&snapshot_change_summary(older, snap));
-            }
-            text
-        }),
+    let title = match app.tab {
+        Tab::Installed => "inspector",
+        Tab::Search => "result",
+        Tab::Groups => "group",
+        Tab::Snapshots => "snapshot",
     };
-    let paragraph = Paragraph::new(body.unwrap_or_else(|| "nothing selected".into()))
-        .block(Block::default().borders(Borders::ALL).title(" detail "));
+    let paragraph = Paragraph::new(detail_lines(app))
+        .wrap(Wrap { trim: false })
+        .block(panel(title));
     f.render_widget(paragraph, area);
 }
 
+fn detail_lines(app: &App) -> Vec<Line<'static>> {
+    match app.tab {
+        Tab::Installed => match app.selected_installed() {
+            Some(record) => {
+                let pinned = app
+                    .pins
+                    .keys()
+                    .any(|key| key.eq_ignore_ascii_case(&record.name));
+                vec![
+                    headline(&record.name),
+                    rule(),
+                    field("version", &record.version),
+                    field("backend", &record.backend),
+                    field("kind", record.kind.as_str()),
+                    field("pin", if pinned { "held" } else { "free" }),
+                    field("cellar", &record.cellar.display().to_string()),
+                ]
+            }
+            None => quiet("No package selected"),
+        },
+        Tab::Search => match app.selected_search() {
+            Some(package) => vec![
+                headline(&package.name),
+                rule(),
+                field("version", &package.version),
+                field("backend", &package.backend),
+                field("home", &package.homepage),
+                Line::from(""),
+                Line::from(on_panel(package.description, PAPER)),
+            ],
+            None => quiet(if app.search_input.is_empty() {
+                "Press / to search"
+            } else {
+                "No result selected"
+            }),
+        },
+        Tab::Groups => match app.selected_group() {
+            Some(group) => {
+                let mut lines = vec![
+                    headline(&group.name),
+                    rule(),
+                    Line::from(on_panel(group.description, PAPER)),
+                    Line::from(on_panel("members", FOG)),
+                ];
+                if group.packages.is_empty() {
+                    lines.push(Line::from(on_panel("  none", FOG)));
+                } else {
+                    for entry in &group.packages {
+                        let label = match &entry.version {
+                            Some(version) => format!("{}  {version}", entry.name),
+                            None => entry.name.clone(),
+                        };
+                        lines.push(Line::from(on_panel(format!("  {label}"), PAPER)));
+                    }
+                }
+                lines
+            }
+            None => quiet("No group selected"),
+        },
+        Tab::Snapshots => match app.snapshot_state.selected() {
+            Some(index) => match app.snapshots.get(index) {
+                Some(snap) => {
+                    let mut lines = vec![
+                        headline(&snap.id),
+                        rule(),
+                        field("reason", &snap.reason),
+                        field("packages", &snap.packages.len().to_string()),
+                    ];
+                    if let Some(older) = app.snapshots.get(index + 1) {
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(on_panel(
+                            snapshot_change_summary(older, snap),
+                            FOG,
+                        )));
+                    }
+                    lines
+                }
+                None => quiet("No snapshot selected"),
+            },
+            None => quiet("No snapshot selected"),
+        },
+    }
+}
+
+fn headline(text: &str) -> Line<'static> {
+    Line::from(on_panel_bold(text.to_string(), AMBER))
+}
+
+fn rule() -> Line<'static> {
+    Line::from(on_panel("────────", LINE))
+}
+
+fn field(label: &str, value: &str) -> Line<'static> {
+    Line::from(vec![
+        on_panel(format!("{label:<8} "), FOG),
+        on_panel(value.to_string(), PAPER),
+    ])
+}
+
+fn quiet(text: &str) -> Vec<Line<'static>> {
+    vec![Line::from(on_panel(text.to_string(), FOG))]
+}
+
 fn draw_overlay(f: &mut ratatui::Frame, app: &App) {
-    let (title, body) = match app.overlay {
-        Overlay::Help => (
-            " help (q or ? closes) ",
-            "1-4 tabs   j/k move   q quit\n/ search   i install   u upgrade\nr remove (confirm y/n)   z restore (confirm y/n)\nf kind filter   p pin toggle   s snapshot   g group install\nwhile this overlay is open, q does not quit"
-                .to_string(),
-        ),
-        Overlay::ConfirmRemove(i) => {
+    let (title, lines, border, height) = match app.overlay {
+        Overlay::Help => ("help", help_lines(), AMBER, 14),
+        Overlay::ConfirmRemove(index) => {
             let name = app
                 .visible_installed()
-                .get(i)
-                .map(|r| r.name.clone())
+                .get(index)
+                .map(|record| record.name.clone())
                 .unwrap_or_else(|| "package".into());
-            (
-                " confirm remove ",
-                format!("remove {name}?\ny removes it   n, Esc, or q cancels"),
-            )
+            ("remove", confirm_lines(&format!("Remove {name}?")), CLAY, 8)
         }
-        Overlay::ConfirmRestore(i) => {
+        Overlay::ConfirmRestore(index) => {
             let id = app
                 .snapshots
-                .get(i)
-                .map(|s| s.id.as_str())
-                .unwrap_or("snapshot");
-            (
-                " confirm restore ",
-                format!("restore {id}?\ny restores it   n, Esc, or q cancels"),
-            )
+                .get(index)
+                .map(|snap| snap.id.clone())
+                .unwrap_or_else(|| "snapshot".into());
+            ("restore", confirm_lines(&format!("Restore {id}?")), CLAY, 8)
         }
         Overlay::None => return,
     };
-    let popup = centered_rect(70, 10, f.area());
-    f.render_widget(Clear, popup);
-    let paragraph = Paragraph::new(body).block(Block::default().borders(Borders::ALL).title(title));
-    f.render_widget(paragraph, popup);
+    let area = centered_rect(72, height, f.area());
+    f.render_widget(Clear, area);
+    let paragraph = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(panel(title).border_style(Style::new().fg(border)));
+    f.render_widget(paragraph, area);
+}
+
+fn help_lines() -> Vec<Line<'static>> {
+    vec![
+        Line::from(on_panel_bold("navigate", AMBER)),
+        Line::from(keycaps(&[("1-4", "tabs"), ("j/k", "move"), ("q", "quit")])),
+        Line::from(""),
+        Line::from(on_panel_bold("act", AMBER)),
+        Line::from(keycaps(&[
+            ("/", "search"),
+            ("i", "install"),
+            ("u", "upgrade"),
+            ("g", "group"),
+        ])),
+        Line::from(keycaps(&[
+            ("r", "remove"),
+            ("z", "restore"),
+            ("f", "kind"),
+            ("p", "pin"),
+            ("s", "snapshot"),
+        ])),
+        Line::from(""),
+        Line::from(on_panel(
+            "y confirms. n, esc, or q cancels. q does not quit while this overlay is open.",
+            FOG,
+        )),
+    ]
+}
+
+fn confirm_lines(question: &str) -> Vec<Line<'static>> {
+    vec![
+        Line::from(on_panel_bold(question.to_string(), PAPER)),
+        Line::from(""),
+        Line::from(keycaps(&[("y", "confirm"), ("n", "cancel")])),
+        Line::from(on_panel("esc or q also cancels", FOG)),
+    ]
 }
 
 fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
@@ -822,102 +1070,191 @@ fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
 
 fn draw_installed(f: &mut ratatui::Frame, app: &App, area: Rect) {
     let visible = app.visible_installed();
+    let title = format!("installed · {}", kind_filter_label(app.kind_filter));
+    if visible.is_empty() {
+        draw_empty(f, area, &title, "Nothing installed in this prefix.");
+        return;
+    }
     let items: Vec<ListItem> = visible
         .iter()
-        .map(|r| {
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{:<24}", r.name), Style::default().fg(Color::Cyan)),
-                Span::raw(format!("{:<12}", r.version)),
-                Span::raw(format!("{:<8}", r.backend)),
-                Span::raw(format!("{:<6}", r.kind.as_str())),
-                Span::styled(
-                    r.cellar.display().to_string(),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ]))
+        .map(|record| {
+            let pinned = app
+                .pins
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case(&record.name));
+            installed_item(record, pinned, area.width)
         })
         .collect();
-    let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(format!(
-            " installed ({}) ",
-            kind_filter_label(app.kind_filter)
-        )))
-        .highlight_style(
-            Style::default()
-                .add_modifier(Modifier::BOLD)
-                .bg(Color::DarkGray),
-        );
-    f.render_stateful_widget(list, area, &mut app.installed_state.clone());
+    render_list(f, items, &title, area, &mut app.installed_state.clone());
+}
+
+fn installed_item(record: &state::Record, pinned: bool, width: u16) -> ListItem<'static> {
+    let room = usize::from(width.saturating_sub(6));
+    if room < 36 {
+        return ListItem::new(Line::from(on_panel_bold(
+            fit(&record.name, room.max(1)),
+            PAPER,
+        )));
+    }
+    let mut spans = vec![
+        on_panel_bold(fit(&record.name, 22), PAPER),
+        on_panel("  ", FOG),
+        on_panel(fit(&record.version, 12), MINT),
+        on_panel("  ", FOG),
+        on_panel(fit(&record.backend, 8), FOG),
+        on_panel("  ", FOG),
+        kind_span(record.kind.as_str()),
+    ];
+    if pinned {
+        spans.push(on_panel_bold("  pin", AMBER));
+    }
+    ListItem::new(Line::from(spans))
 }
 
 fn draw_search(f: &mut ratatui::Frame, app: &App, area: Rect) {
+    let title = if app.search_input.is_empty() {
+        "search".to_string()
+    } else {
+        format!("search · {}", app.search_input)
+    };
+    if app.search_results.is_empty() {
+        let message = if app.search_input.is_empty() {
+            "Press / to search the catalogs."
+        } else {
+            "No matches."
+        };
+        draw_empty(f, area, &title, message);
+        return;
+    }
     let items: Vec<ListItem> = app
         .search_results
         .iter()
-        .map(|p| {
-            ListItem::new(Line::from(vec![
-                Span::styled(format!("{:<24}", p.name), Style::default().fg(Color::Cyan)),
-                Span::raw(format!("{:<12}", p.version)),
-                Span::raw(format!("{:<8}", p.backend)),
-                Span::raw(p.description.chars().take(60).collect::<String>()),
-            ]))
-        })
+        .map(|package| search_item(package, area.width))
         .collect();
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" search results "),
-        )
-        .highlight_style(
-            Style::default()
-                .add_modifier(Modifier::BOLD)
-                .bg(Color::DarkGray),
-        );
-    f.render_stateful_widget(list, area, &mut app.search_state.clone());
+    render_list(f, items, &title, area, &mut app.search_state.clone());
+}
+
+fn search_item(package: &crate::backend::Package, width: u16) -> ListItem<'static> {
+    let room = usize::from(width.saturating_sub(6));
+    if room < 40 {
+        return ListItem::new(Line::from(on_panel_bold(
+            fit(&package.name, room.max(1)),
+            PAPER,
+        )));
+    }
+    let description_width = room.saturating_sub(46);
+    ListItem::new(Line::from(vec![
+        on_panel_bold(fit(&package.name, 22), PAPER),
+        on_panel("  ", FOG),
+        on_panel(fit(&package.version, 10), MINT),
+        on_panel("  ", FOG),
+        on_panel(fit(&package.backend, 8), FOG),
+        on_panel("  ", FOG),
+        on_panel(fit(&package.description, description_width), FOG),
+    ]))
 }
 
 fn draw_groups(f: &mut ratatui::Frame, app: &App, area: Rect) {
+    if app.groups.is_empty() {
+        draw_empty(f, area, "groups", "No groups yet.");
+        return;
+    }
     let items: Vec<ListItem> = app
         .groups
         .iter()
-        .map(|g| {
+        .map(|group| {
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{:<20}", g.name), Style::default().fg(Color::Cyan)),
-                Span::raw(format!("{:>3} packages", g.packages.len())),
+                on_panel_bold(fit(&group.name, 22), PAPER),
+                on_panel(format!("  {} packages", group.packages.len()), FOG),
             ]))
         })
         .collect();
-    let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(" groups "))
-        .highlight_style(
-            Style::default()
-                .add_modifier(Modifier::BOLD)
-                .bg(Color::DarkGray),
-        );
-    f.render_stateful_widget(list, area, &mut app.group_state.clone());
+    render_list(f, items, "groups", area, &mut app.group_state.clone());
 }
 
 fn draw_snapshots(f: &mut ratatui::Frame, app: &App, area: Rect) {
+    if app.snapshots.is_empty() {
+        draw_empty(f, area, "snapshots", "No snapshots yet.");
+        return;
+    }
     let items: Vec<ListItem> = app
         .snapshots
         .iter()
-        .map(|s| {
+        .map(|snap| {
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{:<28}", s.id), Style::default().fg(Color::Cyan)),
-                Span::raw(format!("{:>3} pkgs", s.packages.len())),
-                Span::raw(format!(" {}", s.reason)),
+                on_panel_bold(fit(&snap.id, 26), PAPER),
+                on_panel(format!("  {:>3}", snap.packages.len()), MINT),
+                on_panel(format!("  {}", fit(&snap.reason, 24)), FOG),
             ]))
         })
         .collect();
+    render_list(f, items, "snapshots", area, &mut app.snapshot_state.clone());
+}
+
+fn render_list(
+    f: &mut ratatui::Frame,
+    items: Vec<ListItem<'static>>,
+    title: &str,
+    area: Rect,
+    state: &mut ListState,
+) {
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(" snapshots "))
+        .block(panel(title))
+        .style(Style::new().bg(PANEL).fg(PAPER))
+        .highlight_symbol(on_panel_bold("❯ ", AMBER))
         .highlight_style(
-            Style::default()
-                .add_modifier(Modifier::BOLD)
-                .bg(Color::DarkGray),
-        );
-    f.render_stateful_widget(list, area, &mut app.snapshot_state.clone());
+            Style::new()
+                .bg(SELECT)
+                .fg(PAPER)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_spacing(HighlightSpacing::Always);
+    f.render_stateful_widget(list, area, state);
+}
+
+fn draw_empty(f: &mut ratatui::Frame, area: Rect, title: &str, message: &str) {
+    let paragraph = Paragraph::new(on_panel(message.to_string(), FOG)).block(panel(title));
+    f.render_widget(paragraph, area);
+}
+
+fn kind_span(kind: &str) -> Span<'static> {
+    let color = match kind {
+        "app" => AMBER,
+        "cli" => MINT,
+        "library" => Color::Rgb(126, 168, 214),
+        "plugin" => Color::Rgb(186, 152, 214),
+        _ => FOG,
+    };
+    Span::styled(
+        format!(" {kind} "),
+        Style::new().fg(INK).bg(color).add_modifier(Modifier::BOLD),
+    )
+}
+
+fn fit(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= width {
+        return format!("{text:<width$}");
+    }
+    if width == 1 {
+        return "…".into();
+    }
+    let keep: String = text.chars().take(width - 1).collect();
+    format!("{keep}…")
+}
+
+fn short_path(path: &std::path::Path, max: usize) -> String {
+    let text = path.display().to_string();
+    let count = text.chars().count();
+    if count <= max {
+        return text;
+    }
+    let keep = max.saturating_sub(1);
+    let tail: String = text.chars().skip(count - keep).collect();
+    format!("…{tail}")
 }
 
 /// Kind is re-exported for the ledger display.
@@ -1159,5 +1496,123 @@ mod tests {
         let text = snapshot_change_summary(&older, &newer);
         assert!(text.contains("jq 1.7->1.8"), "{text}");
         assert!(text.contains("rg"), "{text}");
+    }
+
+    fn sample_app() -> App {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut installed_state = ListState::default();
+        installed_state.select(Some(0));
+        let mut pins = BTreeMap::new();
+        pins.insert("jq".into(), "1.8".into());
+        App {
+            prefix: std::path::PathBuf::from("/prefix"),
+            tab: Tab::Installed,
+            installed: vec![state::Record {
+                name: "jq".into(),
+                version: "1.8".into(),
+                backend: "brew".into(),
+                cellar: std::path::PathBuf::from("/prefix/cellar/jq/1.8"),
+                installed_at: String::new(),
+                kind: Kind::Cli,
+                depends_on: vec![],
+                prefix: std::path::PathBuf::from("/prefix"),
+            }],
+            groups: vec![Group {
+                name: "dev".into(),
+                description: "tools".into(),
+                packages: vec![],
+            }],
+            snapshots: vec![],
+            search_input: "jq".into(),
+            search_results: vec![Package {
+                name: "jq".into(),
+                version: "1.8".into(),
+                description: "command-line json processor".into(),
+                homepage: "https://jqlang.org".into(),
+                backend: "brew".into(),
+                tags: vec![],
+            }],
+            search_state: {
+                let mut state = ListState::default();
+                state.select(Some(0));
+                state
+            },
+            installed_state,
+            group_state: {
+                let mut state = ListState::default();
+                state.select(Some(0));
+                state
+            },
+            snapshot_state: ListState::default(),
+            status: "ready".into(),
+            input_mode: false,
+            overlay: Overlay::None,
+            kind_filter: KindFilter::All,
+            pins,
+            rx,
+            tx,
+        }
+    }
+
+    fn screen(app: &App, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).expect("test terminal");
+        terminal.draw(|frame| draw(frame, app)).expect("draw");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn console_shows_masthead_tabs_and_the_selected_package() {
+        let text = screen(&sample_app(), 100, 28);
+        assert!(text.contains("maca"), "{text}");
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+        assert!(text.contains("Installed"), "{text}");
+        assert!(text.contains("Search"), "{text}");
+        assert!(text.contains("Groups"), "{text}");
+        assert!(text.contains("Snapshots"), "{text}");
+        assert!(text.contains("jq"), "{text}");
+        assert!(text.contains("1.8"), "{text}");
+        assert!(text.contains("ready"), "{text}");
+        assert!(text.contains("pin"), "{text}");
+    }
+
+    #[test]
+    fn every_tab_and_overlay_draws() {
+        let mut app = sample_app();
+        for tab in Tab::ALL {
+            app.tab = tab;
+            app.overlay = Overlay::None;
+            app.input_mode = false;
+            let text = screen(&app, 96, 28);
+            assert!(text.contains(tab.title()), "{tab:?} {text}");
+        }
+        app.overlay = Overlay::Help;
+        let help = screen(&app, 96, 28);
+        assert!(help.contains("upgrade"), "{help}");
+        assert!(help.contains("does not quit"), "{help}");
+        app.tab = Tab::Installed;
+        app.overlay = Overlay::ConfirmRemove(0);
+        let confirm = screen(&app, 96, 28);
+        assert!(confirm.contains("jq"), "{confirm}");
+        assert!(confirm.contains("confirm"), "{confirm}");
+        app.input_mode = true;
+        app.overlay = Overlay::None;
+        let query = screen(&app, 96, 28);
+        assert!(query.contains("jq"), "{query}");
+    }
+
+    #[test]
+    fn narrow_console_still_draws() {
+        let text = screen(&sample_app(), 24, 10);
+        assert!(
+            text.contains("maca") || text.contains("jq") || text.contains("Installed"),
+            "{text}"
+        );
     }
 }
