@@ -44,7 +44,10 @@ All notable changes to maca are recorded here. The format follows
 - Release workflow for five targets (Linux x86_64 and arm64, macOS arm64 and
   Intel, Windows `.zip` via `scripts/package-release.ps1`) with an aggregate
   `SHA256SUMS`, a `windows-live` CI job, and a nightly `smoke.yml`. **Written
-  but never run**: GitHub Actions has been billing-locked.
+  but never run**: GitHub Actions has been billing-locked, so the release
+  matrix has never run.
+- `maca services` stays a non-goal. Windows installer execution and Windows
+  self-update are implemented and have never run on Windows.
 
 ### Changed
 - Minimum supported Rust is 1.100.1, the stable release current on 2026-11-25.
