@@ -271,8 +271,55 @@ pub fn extract_with(
     move_into_place(name, &keg, &dest)
 }
 
+/// True when `path` is a macOS bundle directory (`.app`, `.framework`, …)
+/// that must never be unwrapped when extracting a single-entry archive.
+fn is_macos_bundle(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "app"
+            | "framework"
+            | "prefpane"
+            | "qlgenerator"
+            | "saver"
+            | "plugin"
+            | "bundle"
+            | "xcframework"
+            | "pkg"
+            | "mpkg"
+    )
+}
+
+/// Choose the directory inside `staging` to move into the cellar keg: unwrap a
+/// single leading directory (common for release archives), unless it is a
+/// macOS bundle like `Foo.app` (which must remain a bundle inside the keg).
+/// macOS Finder metadata (`__MACOSX`, `.DS_Store`) is ignored when counting
+/// top-level entries.
+fn pick_extracted_root(staging: &Path, kind: &str, name: &str) -> Result<PathBuf> {
+    let mut visible: Vec<PathBuf> = std::fs::read_dir(staging)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            !matches!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some("__MACOSX" | ".DS_Store")
+            )
+        })
+        .collect();
+    match (visible.pop(), visible.is_empty()) {
+        (Some(only), true) if only.is_dir() && !only.is_symlink() && !is_macos_bundle(&only) => {
+            Ok(only)
+        }
+        (None, _) => Err(Error::Other(anyhow::anyhow!("{kind} for {name} is empty"))),
+        _ => Ok(staging.to_path_buf()),
+    }
+}
+
 /// Extract an arbitrary `.tar.gz` into a fresh `<prefix>/cellar/<name>/<version>/`.
-/// A single leading directory (common for release tarballs) is stripped.
+/// A single leading directory (common for release tarballs) is stripped unless
+/// it is a macOS bundle (e.g. `Foo.app`).
 /// Staged and renamed like [`extract_bottle`], which also keeps symlinks and
 /// permissions exactly as unpacked.
 pub fn extract_tar_gz_to_cellar(
@@ -289,24 +336,14 @@ pub fn extract_tar_gz_to_cellar(
     }
     let staging = Staging::new(cellar_root, name, version)?;
     unpack_tar_gz(name, bytes, &staging.0)?;
-    let mut top: Vec<PathBuf> = std::fs::read_dir(&staging.0)?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    let source = match (top.pop(), top.is_empty()) {
-        (Some(only), true) if only.is_dir() && !only.is_symlink() => only,
-        (None, _) => {
-            return Err(Error::Other(anyhow::anyhow!("tarball for {name} is empty")));
-        }
-        _ => staging.0.clone(),
-    };
+    let source = pick_extracted_root(&staging.0, "tarball", name)?;
     move_into_place(name, &source, &dest)
 }
 
 /// Extract a `.zip` into a fresh `<prefix>/cellar/<name>/<version>/`.
-/// A single leading directory is stripped, matching [`extract_tar_gz_to_cellar`].
-/// Entries that escape the archive (`..`, absolute paths) are refused and
-/// nothing is published.
+/// A single leading directory is stripped unless it is a macOS bundle,
+/// matching [`extract_tar_gz_to_cellar`]. Entries (and symlinks) that escape
+/// the archive (`..`, absolute paths) are refused and nothing is published.
 pub fn extract_zip_to_cellar(
     name: &str,
     version: &str,
@@ -321,17 +358,7 @@ pub fn extract_zip_to_cellar(
     }
     let staging = Staging::new(cellar_root, name, version)?;
     unpack_zip(name, bytes, &staging.0)?;
-    let mut top: Vec<PathBuf> = std::fs::read_dir(&staging.0)?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    let source = match (top.pop(), top.is_empty()) {
-        (Some(only), true) if only.is_dir() && !only.is_symlink() => only,
-        (None, _) => {
-            return Err(Error::Other(anyhow::anyhow!("zip for {name} is empty")));
-        }
-        _ => staging.0.clone(),
-    };
+    let source = pick_extracted_root(&staging.0, "zip", name)?;
     move_into_place(name, &source, &dest)
 }
 
@@ -344,6 +371,66 @@ pub(crate) fn zip_name_is_unsafe(raw: &str) -> bool {
         || raw.starts_with('\\')
         || raw.as_bytes().get(1) == Some(&b':')
         || raw.split(['/', '\\']).any(|c| c == "..")
+}
+
+/// True when a symlink at `entry_rel` pointing to `target` cannot escape the
+/// archive root: `target` must be relative (not absolute or drive-prefixed)
+/// and walking its components from `entry_rel.parent()` must never climb above
+/// depth 0. By induction, no chain of such symlinks can escape the archive.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn zip_symlink_target_safe(entry_rel: &Path, target: &str) -> bool {
+    if target.is_empty()
+        || target.contains('\0')
+        || target.starts_with('/')
+        || target.starts_with('\\')
+        || target.as_bytes().get(1) == Some(&b':')
+    {
+        return false;
+    }
+    let mut depth: isize = entry_rel
+        .parent()
+        .map(|p| {
+            p.components()
+                .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                .count() as isize
+        })
+        .unwrap_or(0);
+    for comp in Path::new(target).components() {
+        match comp {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+/// Refuse to write through a symlink that already exists along `rel`'s parent
+/// path inside `dest`.
+fn ensure_no_symlink_ancestor(dest: &Path, rel: &Path, name: &str) -> Result<()> {
+    let mut cur = dest.to_path_buf();
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    for comp in parent.components() {
+        cur.push(comp);
+        if cur
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(Error::Unsupported(format!(
+                "zip entry {} in {name} traverses a symlink",
+                rel.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn unpack_zip(name: &str, bytes: &[u8], dest: &Path) -> Result<()> {
@@ -378,6 +465,7 @@ fn unpack_zip(name: &str, bytes: &[u8], dest: &Path) -> Result<()> {
                 rel.display()
             )));
         }
+        ensure_no_symlink_ancestor(dest, &rel, name)?;
         let out = dest.join(&rel);
         if file.is_dir() {
             std::fs::create_dir_all(&out)?;
@@ -385,6 +473,38 @@ fn unpack_zip(name: &str, bytes: &[u8], dest: &Path) -> Result<()> {
         }
         if let Some(parent) = out.parent() {
             std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        if file.is_symlink() {
+            use std::io::Read;
+            const MAX_LINK_BYTES: u64 = 4096;
+            let mut target_bytes = Vec::new();
+            (&mut file)
+                .take(MAX_LINK_BYTES + 1)
+                .read_to_end(&mut target_bytes)?;
+            if target_bytes.len() as u64 > MAX_LINK_BYTES {
+                return Err(Error::Unsupported(format!(
+                    "zip symlink {} in {name} exceeds {MAX_LINK_BYTES} bytes",
+                    rel.display()
+                )));
+            }
+            let target = String::from_utf8(target_bytes).map_err(|_| {
+                Error::Unsupported(format!(
+                    "zip symlink {} in {name} is not valid UTF-8",
+                    rel.display()
+                ))
+            })?;
+            if !zip_symlink_target_safe(&rel, &target) {
+                return Err(Error::Unsupported(format!(
+                    "zip symlink {} -> {target:?} in {name} escapes the archive",
+                    rel.display()
+                )));
+            }
+            if out.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&out);
+            }
+            std::os::unix::fs::symlink(&target, &out)?;
+            continue;
         }
         let mut writer = std::fs::File::create(&out)?;
         std::io::copy(&mut file, &mut writer)?;
@@ -770,12 +890,16 @@ pub fn link_single_binary(binary: &Path, name: &str, prefix: &Path) -> Result<Pa
 }
 
 /// The `.app` bundles in a keg: at its top level (zip, tar and disk-image
-/// casks) and under `payload/<component>/Applications` (installer packages).
+/// casks), directly under `payload/<component>/` (packages whose
+/// `install-location` is `/Applications`), and under
+/// `payload/<component>/Applications` (packages targeting `/`).
 pub fn keg_apps(keg: &Path) -> Vec<PathBuf> {
     let mut dirs = vec![keg.to_path_buf()];
     if let Ok(components) = std::fs::read_dir(keg.join("payload")) {
         for c in components.flatten() {
-            dirs.push(c.path().join("Applications"));
+            let p = c.path();
+            dirs.push(p.clone());
+            dirs.push(p.join("Applications"));
         }
     }
     let mut apps = Vec::new();
@@ -792,6 +916,7 @@ pub fn keg_apps(keg: &Path) -> Vec<PathBuf> {
         }
     }
     apps.sort();
+    apps.dedup();
     apps
 }
 
@@ -1212,5 +1337,115 @@ mod hardening_tests {
         .unwrap();
         assert_eq!(std::fs::read(dest.join("bin/hello")).unwrap(), b"hi");
         let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn zip_preserves_top_level_app_bundle_instead_of_stripping_it() {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file("Flycut.app/Contents/Info.plist", opts)
+                .unwrap();
+            use std::io::Write;
+            writer.write_all(b"<plist/>").unwrap();
+            writer.finish().unwrap();
+        }
+        let prefix = temp("zip-app");
+        let dest = extract_zip_to_cellar(
+            "flycut",
+            "1.9.6",
+            &cursor.into_inner(),
+            &config::cellar_dir(&prefix),
+        )
+        .unwrap();
+        assert!(dest.join("Flycut.app/Contents/Info.plist").is_file());
+        assert!(!dest.join("Contents").exists());
+        assert_eq!(keg_apps(&dest), vec![dest.join("Flycut.app")]);
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[test]
+    fn tar_gz_preserves_top_level_app_bundle_instead_of_stripping_it() {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        let body = b"<plist/>";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "Demo.app/Contents/Info.plist", &body[..])
+            .unwrap();
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+
+        let prefix = temp("tar-app");
+        let dest =
+            extract_tar_gz_to_cellar("demo", "1.0", &bytes, &config::cellar_dir(&prefix)).unwrap();
+        assert!(dest.join("Demo.app/Contents/Info.plist").is_file());
+        assert_eq!(keg_apps(&dest), vec![dest.join("Demo.app")]);
+        let _ = std::fs::remove_dir_all(&prefix);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_preserves_safe_symlinks_and_refuses_escaping_ones() {
+        let make_zip = |link_path: &str, target: &str| {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut writer = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default();
+                writer
+                    .start_file("App.app/Contents/Frameworks/F.framework/Versions/A/F", opts)
+                    .unwrap();
+                use std::io::Write;
+                writer.write_all(b"bin").unwrap();
+                writer.add_symlink(link_path, target, opts).unwrap();
+                writer.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+
+        let good = make_zip(
+            "App.app/Contents/Frameworks/F.framework/Versions/Current",
+            "A",
+        );
+        let prefix = temp("zip-symlink-ok");
+        let dest =
+            extract_zip_to_cellar("app", "1.0", &good, &config::cellar_dir(&prefix)).unwrap();
+        let link = dest.join("App.app/Contents/Frameworks/F.framework/Versions/Current");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_link(&link).unwrap(), PathBuf::from("A"));
+        let _ = std::fs::remove_dir_all(&prefix);
+
+        for (tag, bad_target) in [("abs", "/etc/passwd"), ("rel", "../../../../../../outside")] {
+            let bad = make_zip("App.app/Contents/evil", bad_target);
+            let prefix = temp(&format!("zip-symlink-{tag}"));
+            let err = extract_zip_to_cellar("bad", "1.0", &bad, &config::cellar_dir(&prefix))
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Unsupported(_)),
+                "{tag}: expected Unsupported, got {err}"
+            );
+            assert!(!config::cellar_dir(&prefix).join("bad").exists());
+            let _ = std::fs::remove_dir_all(&prefix);
+        }
+    }
+
+    #[test]
+    fn keg_apps_finds_bundles_directly_under_pkg_payload_component() {
+        let keg = temp("keg-apps-pkg");
+        std::fs::create_dir_all(keg.join("payload/temp/ProxyBridge.app/Contents")).unwrap();
+        std::fs::create_dir_all(keg.join("payload/pkg/Applications/Capsomnia.app/Contents"))
+            .unwrap();
+        let found = keg_apps(&keg);
+        assert_eq!(
+            found,
+            vec![
+                keg.join("payload/pkg/Applications/Capsomnia.app"),
+                keg.join("payload/temp/ProxyBridge.app"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&keg);
     }
 }
