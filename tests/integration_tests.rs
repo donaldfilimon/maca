@@ -1293,6 +1293,18 @@ fn e2e_github_dry_run_prints_host_asset() {
 /// A Homebrew formula JSON fixture with a bottle for the test host.
 #[cfg(unix)]
 fn formula_json(name: &str, version: &str, bottle_url: &str) -> Vec<u8> {
+    formula_json_with(name, version, bottle_url, &"00".repeat(32), &[])
+}
+
+/// Like `formula_json`, with the bottle's real checksum and executables.
+#[cfg(unix)]
+fn formula_json_with(
+    name: &str,
+    version: &str,
+    bottle_url: &str,
+    bottle_sha: &str,
+    executables: &[&str],
+) -> Vec<u8> {
     let keys: &[&str] = if cfg!(target_os = "macos") {
         if cfg!(target_arch = "aarch64") {
             &[
@@ -1313,7 +1325,7 @@ fn formula_json(name: &str, version: &str, bottle_url: &str) -> Vec<u8> {
     for key in keys {
         files.insert(
             (*key).to_string(),
-            serde_json::json!({ "url": bottle_url, "sha256": "00".repeat(32) }),
+            serde_json::json!({ "url": bottle_url, "sha256": bottle_sha }),
         );
     }
     serde_json::to_vec(&serde_json::json!({
@@ -1322,13 +1334,88 @@ fn formula_json(name: &str, version: &str, bottle_url: &str) -> Vec<u8> {
         "homepage": "https://example.test",
         "versions": { "stable": version },
         "urls": { "stable": { "url": bottle_url } },
-        "executables": [],
+        "executables": executables,
         "bottle": { "stable": { "files": files } },
         "dependencies": [],
         "uses_from_macos": [],
         "disabled": false
     }))
     .unwrap()
+}
+
+/// A bottle whose scripts and `.pc` file name Homebrew's placeholders gets
+/// them rewritten to the maca prefix and cellar, and keeps its file modes.
+#[cfg(unix)]
+#[test]
+fn e2e_bottle_text_files_get_their_placeholders_rewritten() {
+    use std::os::unix::fs::PermissionsExt;
+    let bottle = tarball(&[
+        (
+            "pkg/1.0/bin/pkg-tool",
+            0o755,
+            "#!/bin/sh\necho \"prefix=@@HOMEBREW_PREFIX@@ cellar=@@HOMEBREW_CELLAR@@\"\n",
+        ),
+        (
+            "pkg/1.0/lib/pkgconfig/pkg.pc",
+            0o444,
+            "prefix=@@HOMEBREW_PREFIX@@\nlibdir=@@HOMEBREW_CELLAR@@/pkg/1.0/lib\n",
+        ),
+    ]);
+    let mut routes = HashMap::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    routes.insert(
+        "/pkg.json".to_string(),
+        formula_json_with(
+            "pkg",
+            "1.0",
+            &format!("{base}/pkg-1.0.bottle.tar.gz"),
+            &sha256(&bottle),
+            &["pkg-tool"],
+        ),
+    );
+    routes.insert("/pkg-1.0.bottle.tar.gz".to_string(), bottle);
+    routes.insert(
+        "/token?service=ghcr.io&scope=repository:homebrew/core/pkg:pull".to_string(),
+        br#"{"token":"t"}"#.to_vec(),
+    );
+    serve_on(listener, routes);
+    let sb = Sandbox::new("bottle-text");
+    let token_url = format!("{base}/token");
+    let out = sb.run_env(
+        &[
+            "install",
+            "pkg",
+            "--backend",
+            "brew",
+            "--prefix",
+            sb.prefix().to_str().unwrap(),
+            "--no-snapshot",
+        ],
+        &[
+            ("MACA_FORMULA_API", base.as_str()),
+            ("MACA_GHCR_TOKEN_URL", token_url.as_str()),
+        ],
+    );
+    assert!(out.0, "{}", out.1);
+    let prefix = sb.prefix();
+    let cellar = prefix.join("cellar");
+    let ran = sb.exec("pkg-tool");
+    assert_eq!(
+        ran,
+        format!("prefix={} cellar={}", prefix.display(), cellar.display())
+    );
+    let pc = cellar.join("pkg/1.0/lib/pkgconfig/pkg.pc");
+    let text = std::fs::read_to_string(&pc).unwrap();
+    assert!(!text.contains("@@HOMEBREW"), "{text}");
+    assert!(
+        text.starts_with(&format!("prefix={}", prefix.display())),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::metadata(&pc).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
 }
 
 /// A named brew version is served by a versioned formula (`python@3.12`) when

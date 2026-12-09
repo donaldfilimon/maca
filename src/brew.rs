@@ -31,6 +31,15 @@ fn cask_api() -> String {
 }
 const FORMULA_INDEX: &str = "https://formulae.brew.sh/api/formula.json";
 const GHCR_TOKEN: &str = "https://ghcr.io/token";
+
+/// The GHCR token endpoint. `MACA_GHCR_TOKEN_URL` overrides it (tests point
+/// it at a loopback server, like the other catalog knobs).
+fn ghcr_token_url() -> String {
+    std::env::var("MACA_GHCR_TOKEN_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| GHCR_TOKEN.to_string())
+}
 const INDEX_TTL_SECS: u64 = 3600;
 
 #[derive(Debug, Deserialize)]
@@ -267,8 +276,8 @@ fn runtime_deps(formula: &Formula) -> Vec<String> {
         .collect()
 }
 
-/// Everything after a keg exists on disk: the `opt/` link, Mach-O and ELF
-/// relocation, `bin/` and `share/` links, and the ledger record.
+/// Everything after a keg exists on disk: the `opt/` link, Mach-O, ELF and
+/// text-file relocation, `bin/` and `share/` links, and the ledger record.
 fn finish_keg(
     name: &str,
     version: &str,
@@ -293,6 +302,15 @@ fn finish_keg(
     )?;
     if relocated > 0 {
         tracing::info!("relocated {relocated} ELF files");
+    }
+    // Text files (scripts, .pc, .cmake, .la) that name the same tokens.
+    let texts = crate::text_reloc::rewrite_text_placeholders(
+        keg,
+        &opts.prefix,
+        &crate::config::cellar_dir(&opts.prefix),
+    )?;
+    if texts > 0 {
+        tracing::info!("rewrote Homebrew placeholders in {texts} text files");
     }
     let linked = install::link_bins(keg, executables, &opts.prefix)?;
     let _ = install::link_share(keg, &opts.prefix);
@@ -997,7 +1015,7 @@ fn ghcr_repo_scope(name: &str) -> String {
 
 async fn ghcr_anonymous_token(formula_name: &str) -> Result<String> {
     let scope = ghcr_repo_scope(formula_name);
-    let url = format!("{GHCR_TOKEN}?service=ghcr.io&scope={scope}");
+    let url = format!("{}?service=ghcr.io&scope={scope}", ghcr_token_url());
     let bytes = install::download(&url).await?;
     #[derive(Deserialize)]
     struct TokenResp {
