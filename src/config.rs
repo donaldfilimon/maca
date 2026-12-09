@@ -39,6 +39,9 @@ pub struct Config {
     /// GitHub `owner/repo` used by `maca self-update`.
     #[serde(default)]
     pub update_repo: Option<String>,
+    /// Where `--link-apps` links cask `.app` bundles. Empty => `~/Applications`.
+    #[serde(default)]
+    pub apps_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -245,6 +248,33 @@ pub fn cellar_dir(prefix: &std::path::Path) -> PathBuf {
     prefix.join("cellar")
 }
 
+/// Where `--link-apps` links `.app` bundles: `MACA_APPS_DIR`, then `apps_dir`
+/// in `config.toml`, then `~/Applications` (never `/Applications`, which
+/// would need root).
+pub fn apps_dir() -> PathBuf {
+    apps_dir_with(
+        std::env::var("MACA_APPS_DIR").ok().as_deref(),
+        Config::load().ok().and_then(|c| c.apps_dir),
+    )
+}
+
+/// [`apps_dir`] given its two explicit sources (pure, testable).
+pub fn apps_dir_with(env_value: Option<&str>, configured: Option<PathBuf>) -> PathBuf {
+    if let Some(env) = env_value
+        && !env.trim().is_empty()
+    {
+        return PathBuf::from(env);
+    }
+    if let Some(dir) = configured
+        && !dir.as_os_str().is_empty()
+    {
+        return dir;
+    }
+    directories::BaseDirs::new()
+        .map(|b| b.home_dir().join("Applications"))
+        .unwrap_or_else(|| PathBuf::from("Applications"))
+}
+
 pub fn bin_dir(prefix: &std::path::Path) -> PathBuf {
     prefix.join("bin")
 }
@@ -259,6 +289,20 @@ pub fn ensure_dirs(prefix: &std::path::Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apps_dir_prefers_env_then_config_then_home() {
+        assert_eq!(
+            apps_dir_with(Some("/e"), Some(PathBuf::from("/c"))),
+            PathBuf::from("/e")
+        );
+        assert_eq!(
+            apps_dir_with(Some(" "), Some(PathBuf::from("/c"))),
+            PathBuf::from("/c")
+        );
+        let home = apps_dir_with(None, None);
+        assert!(home.ends_with("Applications"), "{}", home.display());
+    }
 
     #[test]
     fn env_override_wins() {

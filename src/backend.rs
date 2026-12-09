@@ -87,6 +87,9 @@ pub struct InstallOptions {
     /// an older artifact fetches it; one that cannot refuses, rather than
     /// installing the current version and leaving the caller to notice.
     pub version: Option<String>,
+    /// Link a cask's `.app` bundles into the apps directory (`~/Applications`
+    /// unless configured). Never on by default.
+    pub link_apps: bool,
 }
 
 impl InstallOptions {
@@ -111,6 +114,7 @@ impl Default for InstallOptions {
             no_snapshot: false,
             jobs: 4,
             version: None,
+            link_apps: false,
         }
     }
 }
@@ -455,6 +459,7 @@ pub fn remove_keg(prefix: &std::path::Path, keg: &std::path::Path) -> Result<()>
         )));
     }
     let _ = install::unlink_share(keg, prefix);
+    install::unlink_apps(&config::apps_dir(), keg);
     let bin_dir = config::bin_dir(prefix);
     #[cfg(not(windows))]
     if bin_dir.exists() {
@@ -534,6 +539,7 @@ pub async fn apply_planned_upgrade(
         prefix: prefix.to_path_buf(),
         cellar: None,
         kind: record.kind,
+        link_apps: false,
         ..Default::default()
     };
     let outcome = install_with_backend(&record.backend, &record.name, &opts).await?;

@@ -10,6 +10,7 @@
 pub mod aqua;
 pub mod backend;
 pub mod brew;
+pub mod cask_media;
 pub mod config;
 pub mod custom;
 pub mod elf;

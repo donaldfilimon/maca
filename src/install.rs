@@ -234,6 +234,29 @@ pub fn extract_bottle(
     move_into_place(name, &staged, &dest)
 }
 
+/// Build a keg for `name` at `version` by letting `fill(work, keg)` populate
+/// `keg`; `work` is scratch space for the image or archive being unpacked.
+/// Staged and renamed like [`extract_bottle`], so a failed `fill` leaves
+/// nothing behind and an existing keg is returned untouched.
+pub fn extract_with(
+    name: &str,
+    version: &str,
+    cellar_root: &Path,
+    fill: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<PathBuf> {
+    require_component("package name", name)?;
+    require_component("version", version)?;
+    let dest = cellar_root.join(name).join(version);
+    if dest.exists() {
+        return Ok(dest);
+    }
+    let staging = Staging::new(cellar_root, name, version)?;
+    let work = staging.0.join("work");
+    let keg = staging.0.join("keg");
+    fill(&work, &keg)?;
+    move_into_place(name, &keg, &dest)
+}
+
 /// Extract an arbitrary `.tar.gz` into a fresh `<prefix>/cellar/<name>/<version>/`.
 /// A single leading directory (common for release tarballs) is stripped.
 /// Staged and renamed like [`extract_bottle`], which also keeps symlinks and
@@ -730,6 +753,80 @@ pub fn link_single_binary(binary: &Path, name: &str, prefix: &Path) -> Result<Pa
         )));
     }
     Ok(link)
+}
+
+/// The `.app` bundles in a keg: at its top level (zip, tar and disk-image
+/// casks) and under `payload/<component>/Applications` (installer packages).
+pub fn keg_apps(keg: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![keg.to_path_buf()];
+    if let Ok(components) = std::fs::read_dir(keg.join("payload")) {
+        for c in components.flatten() {
+            dirs.push(c.path().join("Applications"));
+        }
+    }
+    let mut apps = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_app = path.extension().is_some_and(|e| e == "app");
+            if is_app && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                apps.push(path);
+            }
+        }
+    }
+    apps.sort();
+    apps
+}
+
+/// Link each `.app` in `keg` into `apps_dir`. An entry that is not a link
+/// into this package's cellar directory is left alone and reported.
+pub fn link_apps(keg: &Path, apps_dir: &Path) -> Result<Vec<PathBuf>> {
+    let apps = keg_apps(keg);
+    if apps.is_empty() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(apps_dir)?;
+    let mut linked = Vec::new();
+    for app in apps {
+        let Some(name) = app.file_name() else {
+            continue;
+        };
+        let link = apps_dir.join(name);
+        if place_link(&app, &link, own_root(keg))? {
+            linked.push(link);
+        }
+    }
+    Ok(linked)
+}
+
+/// True when `apps_dir` holds a link into `package_dir` (`cellar/<name>`),
+/// i.e. an earlier version of this package was linked there.
+pub fn has_app_links_into(apps_dir: &Path, package_dir: &Path) -> bool {
+    std::fs::read_dir(apps_dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_type().is_ok_and(|t| t.is_symlink())
+                && std::fs::read_link(e.path()).is_ok_and(|t| t.starts_with(package_dir))
+        })
+    })
+}
+
+/// Remove the links in `apps_dir` that point into `keg`. Anything else is
+/// left alone.
+pub fn unlink_apps(apps_dir: &Path, keg: &Path) {
+    let Ok(entries) = std::fs::read_dir(apps_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_symlink())
+            && std::fs::read_link(&path).is_ok_and(|t| t.starts_with(keg))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 pub fn http_client() -> Result<reqwest::Client> {

@@ -131,6 +131,10 @@ fn cask_token(name: &str) -> Option<String> {
 enum CaskArchive {
     Zip,
     TarGz,
+    /// A disk image, mounted and copied out (macOS only).
+    Dmg,
+    /// An installer package, expanded for its payload only (macOS only).
+    Pkg,
 }
 
 #[derive(Debug)]
@@ -145,9 +149,13 @@ struct CaskPlan {
 }
 
 /// What a cask JSON means for this host. Disk images and installer packages
-/// are refused here, before anything is downloaded: maca does not mount or run
-/// them.
+/// are unpacked on macOS only (see `cask_media`); elsewhere, and for any
+/// other format, the cask is refused here, before anything is downloaded.
 fn plan_cask(body: &serde_json::Value) -> Result<CaskPlan> {
+    plan_cask_for(body, cfg!(target_os = "macos"))
+}
+
+fn plan_cask_for(body: &serde_json::Value, macos: bool) -> Result<CaskPlan> {
     let token = json_str(body, "token")
         .filter(|s| install::valid_component(s))
         .ok_or_else(|| Error::Unsupported("cask JSON has no usable token".into()))?;
@@ -157,10 +165,14 @@ fn plan_cask(body: &serde_json::Value) -> Result<CaskPlan> {
     let url = json_str(body, "url")
         .filter(|s| crate::custom::mirror_url_allowed(s))
         .ok_or_else(|| Error::Unsupported(format!("cask {token} has no allowed url")))?;
-    let archive = cask_archive(&url).ok_or_else(|| {
+    let archive = cask_archive(&url, body.get("artifacts"), macos).ok_or_else(|| {
         Error::Unsupported(format!(
-            "cask {token} ships as {url}, which is not a zip or tar archive; \
-             disk images and installer packages are not installed"
+            "cask {token} ships as {url}, which is not a zip or tar archive{}",
+            if macos {
+                " (or a disk image or installer package)"
+            } else {
+                "; disk images and installer packages are unpacked on macOS only"
+            }
         ))
     })?;
     let sha256 = json_str(body, "sha256")
@@ -175,12 +187,29 @@ fn plan_cask(body: &serde_json::Value) -> Result<CaskPlan> {
     })
 }
 
-fn cask_archive(url: &str) -> Option<CaskArchive> {
+/// The archive format of a cask download: by URL extension, or (for a
+/// download with no telling extension) a `pkg` artifact. Disk images and
+/// packages are only recognised when `macos`.
+fn cask_archive(
+    url: &str,
+    artifacts: Option<&serde_json::Value>,
+    macos: bool,
+) -> Option<CaskArchive> {
     let path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if path.ends_with(".zip") {
         Some(CaskArchive::Zip)
     } else if path.ends_with(".tar.gz") || path.ends_with(".tgz") {
         Some(CaskArchive::TarGz)
+    } else if !macos {
+        None
+    } else if path.ends_with(".dmg") {
+        Some(CaskArchive::Dmg)
+    } else if path.ends_with(".pkg")
+        || artifacts
+            .and_then(|v| v.as_array())
+            .is_some_and(|list| list.iter().any(|a| a.get("pkg").is_some()))
+    {
+        Some(CaskArchive::Pkg)
     } else {
         None
     }
@@ -658,8 +687,31 @@ impl BrewBackend {
                 &bytes,
                 &opts.keg_root(),
             )?,
+            CaskArchive::Dmg => {
+                install::extract_with(&plan.token, &plan.version, &opts.keg_root(), |work, keg| {
+                    crate::cask_media::fill_from_dmg(&bytes, work, keg)
+                })?
+            }
+            CaskArchive::Pkg => {
+                install::extract_with(&plan.token, &plan.version, &opts.keg_root(), |work, keg| {
+                    crate::cask_media::fill_from_pkg(&bytes, work, keg)
+                })?
+            }
         };
-        let linked = link_cask_binaries(&cellar, &plan.binaries, &opts.prefix)?;
+        let mut binaries = plan.binaries.clone();
+        if plan.archive == CaskArchive::Pkg {
+            binaries.extend(crate::cask_media::payload_binaries(&cellar));
+        }
+        let linked = link_cask_binaries(&cellar, &binaries, &opts.prefix)?;
+        // `.app` bundles are linked into the apps directory only on request,
+        // or to keep an earlier version's link pointing at the new keg.
+        let apps_dir = crate::config::apps_dir();
+        let package_dir = opts.keg_root().join(&plan.token);
+        if opts.link_apps || install::has_app_links_into(&apps_dir, &package_dir) {
+            for link in install::link_apps(&cellar, &apps_dir)? {
+                println!("linked app {}", link.display());
+            }
+        }
         state::upsert_record(state::record_with_kind(
             &plan.token,
             &plan.version,
@@ -850,6 +902,7 @@ impl BrewBackend {
             let dep_opts = InstallOptions {
                 kind: crate::group::Kind::Library,
                 version: None,
+                link_apps: false,
                 ..opts.clone()
             };
             Box::pin(self.install_with_deps(dep, &dep_opts, visited)).await?;
@@ -1130,28 +1183,57 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_disk_image_cask_is_refused_before_download() {
-        let body = serde_json::json!({
-            "token": "rectangle",
-            "version": "2.0.4",
-            "url": "https://example.com/Rectangle.dmg",
-            "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-        });
-        let err = plan_cask(&body).unwrap_err().to_string();
-        assert!(err.contains("disk images"), "{err}");
+    fn cask_body(url: &str, artifacts: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "token": "tool",
+            "version": "1.0",
+            "url": url,
+            "sha256": "b".repeat(64),
+            "artifacts": artifacts
+        })
     }
 
     #[test]
-    fn an_installer_package_cask_is_refused_before_download() {
+    fn disk_image_and_package_casks_are_planned_on_macos_and_refused_elsewhere() {
+        let none = serde_json::json!([]);
+        for (url, want) in [
+            ("https://example.com/Rectangle.dmg", CaskArchive::Dmg),
+            ("https://example.com/Rectangle.DMG?x=1", CaskArchive::Dmg),
+            ("https://example.com/Tool.pkg", CaskArchive::Pkg),
+            ("https://example.com/Tool.PKG", CaskArchive::Pkg),
+        ] {
+            let body = cask_body(url, none.clone());
+            assert_eq!(plan_cask_for(&body, true).unwrap().archive, want, "{url}");
+            let err = plan_cask_for(&body, false).unwrap_err().to_string();
+            assert!(err.contains("macOS only"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_download_with_no_extension_is_a_package_only_when_a_pkg_artifact_says_so() {
+        let url = "https://example.com/download?id=7";
+        let pkg = cask_body(url, serde_json::json!([{"pkg": ["Tool.pkg"]}]));
+        assert_eq!(plan_cask_for(&pkg, true).unwrap().archive, CaskArchive::Pkg);
+        let app = cask_body(url, serde_json::json!([{"app": ["Tool.app"]}]));
+        assert!(plan_cask_for(&app, true).is_err());
+    }
+
+    #[test]
+    fn unknown_installer_formats_are_still_refused_everywhere() {
         for url in [
-            "https://example.com/Tool.pkg",
-            "https://example.com/Tool.PKG",
             "https://example.com/Tool.mpkg",
             "https://example.com/Tool.exe",
+            "https://example.com/Tool.7z",
         ] {
-            let body = serde_json::json!({"token": "tool", "version": "1.0", "url": url});
-            assert!(plan_cask(&body).is_err(), "{url} should be refused");
+            let body = cask_body(url, serde_json::json!([]));
+            assert!(
+                plan_cask_for(&body, true).is_err(),
+                "{url} should be refused"
+            );
+            assert!(
+                plan_cask_for(&body, false).is_err(),
+                "{url} should be refused"
+            );
         }
     }
 

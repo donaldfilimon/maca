@@ -345,6 +345,7 @@ pub fn restore(id: &str, prefix: &Path) -> Result<SnapshotManifest> {
     sweep_dangling_links(&config::bin_dir(prefix), &cellar_root, false);
     sweep_dangling_links(&prefix.join("opt"), &cellar_root, false);
     sweep_dangling_links(&prefix.join("share"), &cellar_root, true);
+    sweep_dangling_links(&config::apps_dir(), &cellar_root, false);
     #[cfg(not(windows))]
     for link in &manifest.bin_links {
         if !scope.has_path(&link.target) || !link.target.exists() {

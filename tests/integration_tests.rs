@@ -1821,3 +1821,254 @@ fn e2e_cask_zip_with_a_path_escape_is_refused() {
         assert!(!outside.exists(), "{} was written", outside.display());
     }
 }
+
+/// A loopback cask API serving `token` with an arbitrary download.
+#[cfg(target_os = "macos")]
+fn cask_api_for(
+    token: &str,
+    file: &str,
+    bytes: Vec<u8>,
+    sha: &str,
+    artifacts: serde_json::Value,
+) -> String {
+    let mut routes = HashMap::new();
+    routes.insert(format!("/{file}"), bytes);
+    let base = serve(routes);
+    let body = serde_json::json!({
+        "token": token,
+        "version": "1.0",
+        "url": format!("{base}/{file}"),
+        "sha256": sha,
+        "artifacts": artifacts,
+    });
+    let mut api = HashMap::new();
+    api.insert(format!("/cask/{token}.json"), body.to_string().into_bytes());
+    format!("{}/cask", serve(api))
+}
+
+/// Run a macOS tool; panic with its output when it fails.
+#[cfg(target_os = "macos")]
+fn run_tool(program: &str, args: &[&std::ffi::OsStr]) {
+    let out = Command::new(program).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{program} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// A scratch directory holding `Demo.app/Contents/MacOS/demo`.
+#[cfg(target_os = "macos")]
+fn demo_app_dir(tag: &str, prints: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("maca-e2e-src-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let macos = dir.join("Demo.app/Contents/MacOS");
+    std::fs::create_dir_all(&macos).unwrap();
+    let exe = macos.join("demo");
+    std::fs::write(&exe, format!("#!/bin/sh\necho {prints}\n")).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// True when `hdiutil info` still lists a volume under `path`.
+#[cfg(target_os = "macos")]
+fn mounted_under(path: &std::path::Path) -> bool {
+    let out = Command::new("hdiutil").arg("info").output().unwrap();
+    String::from_utf8_lossy(&out.stdout).contains(path.to_str().unwrap())
+}
+
+/// A disk-image cask is mounted, copied into the keg, detached, linked into
+/// the apps directory only with `--link-apps`, and unlinked on remove.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_cask_dmg_install_link_apps_and_remove() {
+    let src = demo_app_dir("dmg", "from-dmg");
+    let dmg = std::env::temp_dir().join(format!("maca-e2e-demo-{}.dmg", std::process::id()));
+    let _ = std::fs::remove_file(&dmg);
+    run_tool(
+        "hdiutil",
+        &[
+            "create".as_ref(),
+            "-quiet".as_ref(),
+            "-srcfolder".as_ref(),
+            src.as_os_str(),
+            "-volname".as_ref(),
+            "Demo".as_ref(),
+            "-fs".as_ref(),
+            "HFS+".as_ref(),
+            "-format".as_ref(),
+            "UDZO".as_ref(),
+            dmg.as_os_str(),
+        ],
+    );
+    let bytes = std::fs::read(&dmg).unwrap();
+    let api = cask_api_for(
+        "demodmg",
+        "Demo.dmg",
+        bytes.clone(),
+        &sha256(&bytes),
+        serde_json::json!([
+            {"app": ["Demo.app"]},
+            {"binary": ["$APPDIR/Demo.app/Contents/MacOS/demo"], "target": "demodmg"}
+        ]),
+    );
+    let sb = Sandbox::new("caskdmg");
+    let apps = sb.home.join("apps");
+    let env = [
+        ("MACA_CASK_API", api.as_str()),
+        ("MACA_APPS_DIR", apps.to_str().unwrap()),
+    ];
+
+    // Without --link-apps the apps directory is untouched.
+    let (ok, text) = sb.run_env(&["install", "cask:demodmg", "--backend", "brew"], &env);
+    assert!(ok, "{text}");
+    assert_eq!(sb.exec("demodmg"), "from-dmg");
+    let keg = sb.prefix().join("cellar/demodmg/1.0");
+    assert!(keg.join("Demo.app/Contents/MacOS/demo").is_file());
+    assert!(!apps.exists(), "apps dir must not be created by default");
+    assert!(!mounted_under(&sb.home), "the volume was left mounted");
+    let (ok, text) = sb.run_env(&["remove", "demodmg", "--no-snapshot"], &env);
+    assert!(ok, "{text}");
+
+    // With --link-apps the bundle is linked, and remove unlinks it.
+    let (ok, text) = sb.run_env(
+        &[
+            "install",
+            "cask:demodmg",
+            "--backend",
+            "brew",
+            "--link-apps",
+        ],
+        &env,
+    );
+    assert!(ok, "{text}");
+    let link = apps.join("Demo.app");
+    assert_eq!(std::fs::read_link(&link).unwrap(), keg.join("Demo.app"));
+    let (ok, text) = sb.run_env(&["remove", "demodmg", "--no-snapshot"], &env);
+    assert!(ok, "{text}");
+    assert!(link.symlink_metadata().is_err(), "remove left the app link");
+    assert!(!keg.exists());
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_file(&dmg);
+}
+
+/// A bad checksum is refused before anything is mounted; a download that is
+/// not a disk image fails, and neither leaves a keg or a mounted volume.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_cask_dmg_failures_leave_nothing_behind() {
+    let sb = Sandbox::new("caskdmgbad");
+    let apps = sb.home.join("apps");
+    let junk = b"this is not a disk image".to_vec();
+
+    let api = cask_api_for(
+        "badsumdmg",
+        "Bad.dmg",
+        junk.clone(),
+        &"0".repeat(64),
+        serde_json::json!([]),
+    );
+    let (ok, text) = sb.run_env(
+        &["install", "cask:badsumdmg", "--backend", "brew"],
+        &[
+            ("MACA_CASK_API", api.as_str()),
+            ("MACA_APPS_DIR", apps.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok, "{text}");
+    assert!(text.contains("checksum"), "{text}");
+    assert!(!sb.prefix().join("cellar/badsumdmg").exists());
+
+    let api = cask_api_for(
+        "junkdmg",
+        "Junk.dmg",
+        junk.clone(),
+        &sha256(&junk),
+        serde_json::json!([]),
+    );
+    let (ok, text) = sb.run_env(
+        &["install", "cask:junkdmg", "--backend", "brew"],
+        &[
+            ("MACA_CASK_API", api.as_str()),
+            ("MACA_APPS_DIR", apps.to_str().unwrap()),
+        ],
+    );
+    assert!(!ok, "{text}");
+    assert!(text.contains("hdiutil"), "{text}");
+    assert!(!sb.prefix().join("cellar/junkdmg").exists());
+    assert!(sb.installed_version("junkdmg").is_none());
+    assert!(!mounted_under(&sb.home));
+    let leftovers: Vec<_> = std::fs::read_dir(sb.prefix().join("cellar"))
+        .map(|d| d.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "staging left behind: {leftovers:?}");
+}
+
+/// An installer-package cask is expanded for its payload only: the payload
+/// lands in the keg, its binaries are linked, and nothing is run or written
+/// outside the keg.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_cask_pkg_installs_the_payload_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = demo_app_dir("pkg", "unused");
+    let bin = root.join("usr/local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tool = bin.join("demopkg");
+    std::fs::write(&tool, "#!/bin/sh\necho from-pkg\n").unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(root.join("Applications")).unwrap();
+    std::fs::rename(root.join("Demo.app"), root.join("Applications/Demo.app")).unwrap();
+    let pkg = std::env::temp_dir().join(format!("maca-e2e-demo-{}.pkg", std::process::id()));
+    let _ = std::fs::remove_file(&pkg);
+    run_tool(
+        "pkgbuild",
+        &[
+            "--quiet".as_ref(),
+            "--root".as_ref(),
+            root.as_os_str(),
+            "--identifier".as_ref(),
+            "test.maca.demo".as_ref(),
+            "--version".as_ref(),
+            "1.0".as_ref(),
+            "--install-location".as_ref(),
+            "/".as_ref(),
+            pkg.as_os_str(),
+        ],
+    );
+    let bytes = std::fs::read(&pkg).unwrap();
+    let api = cask_api_for(
+        "demopkg",
+        "Demo.pkg",
+        bytes.clone(),
+        &sha256(&bytes),
+        serde_json::json!([{"pkg": ["Demo.pkg"]}]),
+    );
+    let sb = Sandbox::new("caskpkg");
+    let apps = sb.home.join("apps");
+    let (ok, text) = sb.run_env(
+        &[
+            "install",
+            "cask:demopkg",
+            "--backend",
+            "brew",
+            "--link-apps",
+        ],
+        &[
+            ("MACA_CASK_API", api.as_str()),
+            ("MACA_APPS_DIR", apps.to_str().unwrap()),
+        ],
+    );
+    assert!(ok, "{text}");
+    let keg = sb.prefix().join("cellar/demopkg/1.0");
+    assert!(keg.join("payload/package/usr/local/bin/demopkg").is_file());
+    assert_eq!(sb.exec("demopkg"), "from-pkg");
+    assert!(
+        std::fs::read_link(apps.join("Demo.app"))
+            .unwrap()
+            .starts_with(&keg)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_file(&pkg);
+}

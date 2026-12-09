@@ -103,10 +103,16 @@ enum Commands {
         /// Do not snapshot the prefix before mutating.
         #[arg(long)]
         no_snapshot: bool,
-        /// Install as a Homebrew cask (zip/tar only). Equivalent to the
+        /// Install as a Homebrew cask (zip, tar, and on macOS dmg or pkg). Equivalent to the
         /// `cask:` prefix, e.g. `maca install iterm2 --cask`.
         #[arg(long)]
         cask: bool,
+        /// Link the `.app` bundles of a cask into the apps directory
+        /// (`~/Applications`, or `apps_dir` in config.toml, or
+        /// `MACA_APPS_DIR`). Never on by default; an earlier link is kept
+        /// pointing at the new version on upgrade.
+        #[arg(long)]
+        link_apps: bool,
         /// Install this version instead of the catalog's current one.
         ///
         /// Served where the catalog can provide it: GitHub Releases and Aqua
@@ -470,6 +476,7 @@ impl Ctx {
             no_snapshot,
             jobs: self.jobs,
             version: None,
+            link_apps: false,
         }
     }
 }
@@ -504,6 +511,7 @@ async fn run(cli: Cli) -> Result<()> {
             no_snapshot,
             version,
             cask,
+            link_apps,
             ..
         } => {
             let packages = if cask {
@@ -522,6 +530,7 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let mut opts = ctx.opts(dry_run, kind, build_from_source, no_snapshot);
             opts.version = version;
+            opts.link_apps = link_apps;
             cmd_install(&ctx, &packages, &opts).await
         }
         Commands::List { kind, json } => cmd_list(kind, json),
@@ -719,6 +728,7 @@ async fn install_many(ctx: &Ctx, packages: &[String], opts: &InstallOptions) -> 
         let dry = opts.dry_run;
         let jobs = ctx.jobs;
         let version = opts.version.clone();
+        let link_apps = opts.link_apps;
         handles.push(tokio::spawn(async move {
             let _permit = sem.acquire().await.expect("semaphore closed");
             let opts = InstallOptions {
@@ -730,6 +740,7 @@ async fn install_many(ctx: &Ctx, packages: &[String], opts: &InstallOptions) -> 
                 no_snapshot: true,
                 jobs,
                 version,
+                link_apps,
             };
             // One entry point for every install, so its checks (such as
             // "already installed in another prefix") always run.
@@ -871,6 +882,7 @@ impl maca::upgrade::UpgradeEnv for LiveUpgradeEnv<'_> {
             no_snapshot: true,
             jobs: self.ctx.jobs,
             version: None,
+            link_apps: false,
         };
         let out = backend::install_with_backend(&record.backend, &record.name, &opts).await?;
         // Reclaim the previous version's keg now that the new one is linked
@@ -1716,6 +1728,7 @@ async fn cmd_group(ctx: &Ctx, action: GroupCommands) -> Result<()> {
                         no_snapshot: true,
                         jobs: 1,
                         version: requested_version(entry.version.as_deref()),
+                        link_apps: false,
                     };
                     let out = backend::install_with_backend(
                         entry.backend.as_deref().unwrap_or("auto"),
@@ -1890,6 +1903,7 @@ async fn sync_inner(ctx: &Ctx, lock: &group::Lockfile, dry_run: bool, prune: boo
                 no_snapshot: true,
                 jobs: 1,
                 version: requested_version(Some(&entry.version)),
+                link_apps: false,
             };
             let out = backend::install_with_backend(&entry.backend, &entry.name, &opts).await?;
             check_locked_version(&out, Some(&entry.version))?;
