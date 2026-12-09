@@ -12,8 +12,9 @@ supersedes the "Still open" sections of
 
 ## Delivered
 
-Commits on local `main` since `0.1.0-alpha.2` (`59b1dca`). Nothing is pushed
-or tagged. `bd42fa9` chooses the host cask artifact, fetches a
+Commits on `main` since `0.1.0-alpha.2` (`59b1dca`) through
+`3d03e7a93c6c3010ebba059d98a216847766030a` are on `origin/main`. Nothing is
+tagged. `bd42fa9` chooses the host cask artifact, fetches a
 `https://ghcr.io/v2/...` tap bottle as an OCI blob, and links declared fonts
 under the prefix share directory. `d5681c3` sends a `cask:` spec to Homebrew
 under `--backend auto`. The live installs are in
