@@ -146,13 +146,94 @@ struct CaskPlan {
     archive: CaskArchive,
     /// `(source relative to the keg, link name)`.
     binaries: Vec<(String, String)>,
+    /// Font files relative to the keg, linked into `<prefix>/share/fonts`.
+    fonts: Vec<String>,
 }
 
 /// What a cask JSON means for this host. Disk images and installer packages
 /// are unpacked on macOS only (see `cask_media`); elsewhere, and for any
 /// other format, the cask is refused here, before anything is downloaded.
 fn plan_cask(body: &serde_json::Value) -> Result<CaskPlan> {
-    plan_cask_for(body, cfg!(target_os = "macos"))
+    let host = host_platform();
+    let effective = apply_cask_variation(body, host.os, host.arch, host.codename.as_deref());
+    plan_cask_for(&effective, host.os == "macos")
+}
+
+/// macOS release codenames, newest first. Bottle tags and cask variation
+/// keys use these names (`arm64_tahoe`, `sequoia`).
+const MACOS_CODENAMES_NEWEST_FIRST: &[&str] = &[
+    "golden_gate",
+    "tahoe",
+    "sequoia",
+    "sonoma",
+    "ventura",
+    "monterey",
+    "big_sur",
+];
+
+/// Codenames that are the host release or older, newest first.
+fn macos_codenames_not_newer_than(codename: &str) -> &'static [&'static str] {
+    match MACOS_CODENAMES_NEWEST_FIRST
+        .iter()
+        .position(|c| *c == codename)
+    {
+        Some(i) => &MACOS_CODENAMES_NEWEST_FIRST[i..],
+        None => &[],
+    }
+}
+
+/// Overlay the matching `variations[<tag>]` entry from a Homebrew cask JSON
+/// onto the top-level fields.
+///
+/// Homebrew's cask API puts the newest Apple-Silicon macOS values at top level
+/// and lists only platforms whose values differ under `variations`. On arm64
+/// macOS only an exact `arm64_<codename>` match is applied, so an older
+/// `arm64_monterey` override does not replace the current arm64 build. On
+/// Intel macOS the top-level URL is that arm64 build, so the host codename is
+/// applied, then older Intel codenames. A newer Intel key never wins: a
+/// Sequoia Mac does not take a `tahoe` variation.
+fn apply_cask_variation(
+    body: &serde_json::Value,
+    os: &str,
+    arch: &str,
+    codename: Option<&str>,
+) -> serde_json::Value {
+    let Some(variations) = body.get("variations").and_then(|v| v.as_object()) else {
+        return body.clone();
+    };
+    let key: Option<String> = match (os, arch) {
+        ("macos", "arm64") => codename
+            .map(|c| format!("arm64_{c}"))
+            .filter(|k| variations.contains_key(k)),
+        ("macos", "x86_64") => codename.and_then(|c| {
+            macos_codenames_not_newer_than(c)
+                .iter()
+                .map(|name| (*name).to_string())
+                .find(|k| variations.contains_key(k))
+        }),
+        ("linux", "x86_64") => variations
+            .contains_key("x86_64_linux")
+            .then(|| "x86_64_linux".to_string()),
+        ("linux", "arm64") => variations
+            .contains_key("arm64_linux")
+            .then(|| "arm64_linux".to_string()),
+        _ => None,
+    };
+    let Some(overlay) = key
+        .and_then(|k| variations.get(&k))
+        .and_then(|v| v.as_object())
+    else {
+        return body.clone();
+    };
+    let mut merged = body.clone();
+    if let Some(obj) = merged.as_object_mut() {
+        for field in ["url", "sha256", "version", "artifacts"] {
+            if let Some(val) = overlay.get(field) {
+                obj.insert(field.to_string(), val.clone());
+            }
+        }
+    }
+    merged
 }
 
 fn plan_cask_for(body: &serde_json::Value, macos: bool) -> Result<CaskPlan> {
@@ -184,6 +265,7 @@ fn plan_cask_for(body: &serde_json::Value, macos: bool) -> Result<CaskPlan> {
         sha256,
         archive,
         binaries: cask_binaries(body.get("artifacts")),
+        fonts: cask_fonts(body.get("artifacts")),
     })
 }
 
@@ -216,6 +298,8 @@ fn cask_archive(
 }
 
 /// Binaries a cask declares, with `$APPDIR` rewritten to a path inside the keg.
+/// Entries whose `target` points outside `bin/` (such as `~/.terminfo/...` or
+/// `$APPDIR/...`) are skipped.
 fn cask_binaries(artifacts: Option<&serde_json::Value>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Some(list) = artifacts.and_then(|v| v.as_array()) else {
@@ -235,15 +319,60 @@ fn cask_binaries(artifacts: Option<&serde_json::Value>) -> Vec<(String, String)>
         if source.is_empty() || source.contains("..") {
             continue;
         }
-        let link = item
-            .get("target")
-            .and_then(|v| v.as_str())
+        let target = item.get("target").and_then(|v| v.as_str()).or_else(|| {
+            binaries
+                .get(1)
+                .and_then(|v| v.get("target"))
+                .and_then(|v| v.as_str())
+        });
+        if let Some(t) = target {
+            let non_bin = t.starts_with("~/")
+                || t.starts_with("/$HOME/")
+                || t.starts_with("$HOME/")
+                || t.contains("$APPDIR")
+                || t.contains("/.terminfo/")
+                || t.contains("$HOMEBREW_PREFIX/lib/");
+            if non_bin {
+                continue;
+            }
+        }
+        let link = target
             .and_then(|t| t.rsplit(['/', '\\']).next())
             .filter(|s| install::valid_component(s))
             .unwrap_or_else(|| source.rsplit('/').next().unwrap_or(&source))
             .to_string();
         if install::valid_component(&link) {
             out.push((source, link));
+        }
+    }
+    out
+}
+
+/// Font files a cask declares. A string or an array; `$APPDIR/` is the keg.
+fn cask_fonts(artifacts: Option<&serde_json::Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(list) = artifacts.and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for item in list {
+        let Some(font) = item.get("font") else {
+            continue;
+        };
+        let mut push = |raw: &str| {
+            let path = raw.trim_start_matches("$APPDIR/").trim_start_matches('/');
+            if path.is_empty() || path.contains("..") || path.contains('\\') {
+                return;
+            }
+            out.push(path.to_string());
+        };
+        if let Some(path) = font.as_str() {
+            push(path);
+        } else if let Some(paths) = font.as_array() {
+            for path in paths {
+                if let Some(path) = path.as_str() {
+                    push(path);
+                }
+            }
         }
     }
     out
@@ -556,7 +685,14 @@ impl BrewBackend {
                 if let Some(c) = macos_codename {
                     prefs.push(format!("arm64_{c}"));
                 }
-                for c in ["tahoe", "sequoia", "sonoma", "ventura", "monterey"] {
+                for c in [
+                    "golden_gate",
+                    "tahoe",
+                    "sequoia",
+                    "sonoma",
+                    "ventura",
+                    "monterey",
+                ] {
                     prefs.push(format!("arm64_{c}"));
                 }
             }
@@ -564,7 +700,15 @@ impl BrewBackend {
                 if let Some(c) = macos_codename {
                     prefs.push(c.to_string());
                 }
-                for c in ["tahoe", "sequoia", "sonoma", "ventura", "monterey"] {
+                for c in [
+                    "golden_gate",
+                    "tahoe",
+                    "sequoia",
+                    "sonoma",
+                    "ventura",
+                    "monterey",
+                    "big_sur",
+                ] {
                     prefs.push(c.to_string());
                 }
             }
@@ -761,6 +905,10 @@ impl BrewBackend {
                 })?
             }
         };
+        if !plan.fonts.is_empty() {
+            install::stage_font_files(&cellar, &plan.fonts)?;
+        }
+        install::link_share(&cellar, &opts.prefix)?;
         let mut binaries = plan.binaries.clone();
         if plan.archive == CaskArchive::Pkg {
             binaries.extend(crate::cask_media::payload_binaries(&cellar));
@@ -1003,14 +1151,21 @@ impl BrewBackend {
                 linked_bins: vec![],
             });
         }
-        // homebrew/core bottles are OCI blobs behind an anonymous GHCR
-        // token; a tap's bottles are plain files at its own root_url, and
-        // the directory inside them is the formula's own name.
+        // homebrew/core bottles (and taps hosted on ghcr.io) are OCI blobs
+        // behind an anonymous GHCR token; other tap bottles are plain files at
+        // the tap's own root_url, and the directory inside them is the
+        // formula's own name.
         let (bytes, archive_name) = match self.tap_for(&plan.name) {
-            Some(tap) => (
-                install::download_with_bearer(&plan.url, None).await?,
-                tap.base_name.clone(),
-            ),
+            Some(tap) => {
+                let bytes = match ghcr_scope_from_url(&plan.url) {
+                    Some(scope) => {
+                        let token = ghcr_anonymous_token_for_scope(&scope).await?;
+                        install::download_with_bearer(&plan.url, Some(&token)).await?
+                    }
+                    None => install::download_with_bearer(&plan.url, None).await?,
+                };
+                (bytes, tap.base_name.clone())
+            }
             None => {
                 let token = ghcr_anonymous_token(&plan.name).await?;
                 (
@@ -1125,6 +1280,7 @@ fn macos_codename() -> Option<String> {
         let ver = String::from_utf8(out.stdout).ok()?;
         let major: u32 = ver.split('.').next()?.trim().parse().ok()?;
         let codename = match major {
+            27 => "golden_gate",
             26 => "tahoe",
             15 => "sequoia",
             14 => "sonoma",
@@ -1142,15 +1298,29 @@ fn macos_codename() -> Option<String> {
     }
 }
 
-/// Fetch an anonymous GHCR JWT for `homebrew/core/<name>`.
-/// GHCR repository scope for a formula. Versioned formulae (`python@3.12`)
-/// are published as `homebrew/core/python/3.12`.
+/// GHCR repository scope for a homebrew/core formula. Versioned formulae
+/// (`python@3.12`) are published as `homebrew/core/python/3.12`.
 fn ghcr_repo_scope(name: &str) -> String {
     format!("repository:homebrew/core/{}:pull", name.replace('@', "/"))
 }
 
+/// Extract the GHCR pull scope from an OCI blob URL such as
+/// `https://ghcr.io/v2/shivammathur/php/php/8.4/blobs/sha256:...`.
+fn ghcr_scope_from_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://ghcr.io/v2/")
+        .or_else(|| url.strip_prefix("HTTPS://GHCR.IO/V2/"))?;
+    let (repo, _) = rest.split_once("/blobs/")?;
+    let repo = repo.trim_matches('/');
+    (!repo.is_empty()).then(|| format!("repository:{repo}:pull"))
+}
+
 async fn ghcr_anonymous_token(formula_name: &str) -> Result<String> {
     let scope = ghcr_repo_scope(formula_name);
+    ghcr_anonymous_token_for_scope(&scope).await
+}
+
+async fn ghcr_anonymous_token_for_scope(scope: &str) -> Result<String> {
     let url = format!("{}?service=ghcr.io&scope={scope}", ghcr_token_url());
     let bytes = install::download(&url).await?;
     #[derive(Deserialize)]
@@ -1360,6 +1530,105 @@ mod tests {
             versioned_formula_names("x", "../evil")
                 .iter()
                 .all(|n| install::valid_component(n))
+        );
+    }
+
+    #[test]
+    fn cask_variations_override_intel_and_linux_without_downgrading_current_arm64() {
+        let body = serde_json::json!({
+            "token": "op",
+            "version": "2.0",
+            "url": "https://example.test/op-arm64.zip",
+            "sha256": "a".repeat(64),
+            "variations": {
+                "arm64_monterey": {
+                    "url": "https://example.test/op-old-arm64.zip",
+                    "sha256": "b".repeat(64)
+                },
+                "tahoe": {
+                    "url": "https://example.test/op-intel.zip",
+                    "sha256": "c".repeat(64)
+                },
+                "x86_64_linux": {
+                    "url": "https://example.test/op-linux.zip",
+                    "sha256": "d".repeat(64)
+                }
+            }
+        });
+        // Current arm64 macOS without an exact arm64_tahoe override keeps top-level.
+        let arm_tahoe = apply_cask_variation(&body, "macos", "arm64", Some("tahoe"));
+        assert_eq!(arm_tahoe["url"], "https://example.test/op-arm64.zip");
+        // Older arm64 macOS with exact override uses it.
+        let arm_monterey = apply_cask_variation(&body, "macos", "arm64", Some("monterey"));
+        assert_eq!(arm_monterey["url"], "https://example.test/op-old-arm64.zip");
+        // Intel sequoia does not take a newer `tahoe` key. An older Intel
+        // key is used only when the host codename itself is absent.
+        let intel_newer = apply_cask_variation(&body, "macos", "x86_64", Some("sequoia"));
+        assert_eq!(intel_newer["url"], "https://example.test/op-arm64.zip");
+        let mut with_older = body.clone();
+        with_older["variations"]["sonoma"] = serde_json::json!({
+            "url": "https://example.test/op-intel-sonoma.zip",
+            "sha256": "e".repeat(64)
+        });
+        let intel_older = apply_cask_variation(&with_older, "macos", "x86_64", Some("sequoia"));
+        assert_eq!(
+            intel_older["url"],
+            "https://example.test/op-intel-sonoma.zip"
+        );
+        let intel_exact = apply_cask_variation(&body, "macos", "x86_64", Some("tahoe"));
+        assert_eq!(intel_exact["url"], "https://example.test/op-intel.zip");
+        assert_eq!(intel_exact["sha256"], "c".repeat(64));
+        // Linux picks x86_64_linux.
+        let linux = apply_cask_variation(&body, "linux", "x86_64", None);
+        assert_eq!(linux["url"], "https://example.test/op-linux.zip");
+    }
+
+    #[test]
+    fn cask_fonts_reads_a_string_or_an_array_and_drops_traversal() {
+        let artifacts = serde_json::json!([
+            {"font": "$APPDIR/Inter.ttf"},
+            {"font": ["nested/Already.otf", "../nope.ttf", ""]},
+            {"app": ["Editor.app"]}
+        ]);
+        assert_eq!(
+            cask_fonts(Some(&artifacts)),
+            vec!["Inter.ttf".to_string(), "nested/Already.otf".to_string(),]
+        );
+    }
+
+    #[test]
+    fn cask_binaries_reads_object_target_and_skips_non_bin_targets() {
+        let artifacts = serde_json::json!([
+            {
+                "binary": ["$APPDIR/Zed.app/Contents/MacOS/cli", {"target": "zed"}]
+            },
+            {
+                "binary": ["$APPDIR/Alacritty.app/Contents/Resources/61/alacritty", {"target": "~/.terminfo/61/alacritty"}],
+                "target": "/$HOME/.terminfo/61/alacritty"
+            },
+            {
+                "binary": ["$APPDIR/App.app/Contents/MacOS/Helper.app", {"target": "$APPDIR/Helper.app"}],
+                "target": "$HOMEBREW_PREFIX/bin/$APPDIR/Helper.app"
+            }
+        ]);
+        assert_eq!(
+            cask_binaries(Some(&artifacts)),
+            vec![("Zed.app/Contents/MacOS/cli".to_string(), "zed".to_string())]
+        );
+    }
+
+    #[test]
+    fn ghcr_scope_from_url_extracts_tap_repository_scope() {
+        assert_eq!(
+            ghcr_scope_from_url(
+                "https://ghcr.io/v2/shivammathur/php/php/8.4/blobs/sha256:149d891e"
+            )
+            .as_deref(),
+            Some("repository:shivammathur/php/php/8.4:pull")
+        );
+        assert_eq!(
+            ghcr_scope_from_url("https://example.test/bottles/foo-1.0.tar.gz"),
+            None
         );
     }
 }

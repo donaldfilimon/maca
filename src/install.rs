@@ -89,6 +89,24 @@ const CONNECT_TIMEOUT_SECS: u64 = 20;
 const READ_IDLE_TIMEOUT_SECS: u64 = 60;
 
 pub async fn download_with_bearer(url: &str, bearer: Option<&str>) -> Result<Vec<u8>> {
+    download_request(url, bearer, None).await
+}
+
+/// Like [`download_with_bearer`], with an `Accept` header. GHCR serves an
+/// image index only when the client asks for the OCI index media type.
+pub async fn download_with_accept(
+    url: &str,
+    bearer: Option<&str>,
+    accept: &str,
+) -> Result<Vec<u8>> {
+    download_request(url, bearer, Some(accept)).await
+}
+
+async fn download_request(
+    url: &str,
+    bearer: Option<&str>,
+    accept: Option<&str>,
+) -> Result<Vec<u8>> {
     let client = reqwest::Client::builder()
         .user_agent(format!("maca/{}", crate::VERSION))
         .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
@@ -98,6 +116,9 @@ pub async fn download_with_bearer(url: &str, bearer: Option<&str>) -> Result<Vec
     let mut req = client.get(url);
     if let Some(tok) = bearer {
         req = req.bearer_auth(tok);
+    }
+    if let Some(accept) = accept {
+        req = req.header(reqwest::header::ACCEPT, accept);
     }
     let resp = req
         .send()
@@ -873,6 +894,88 @@ pub fn unlink_share(cellar: &Path, prefix: &Path) -> Result<usize> {
     Ok(count)
 }
 
+/// Put each cask font under `<keg>/share/fonts/<file name>` so [`link_share`]
+/// publishes it inside the prefix and [`unlink_share`] removes it.
+///
+/// A font that already lives at that path is left as it is. Other fonts are
+/// a relative symlink on Unix and a copy on Windows. Paths that climb out of
+/// the keg are skipped.
+pub fn stage_font_files(keg: &Path, relative: &[String]) -> Result<usize> {
+    let dest_dir = keg.join("share").join("fonts");
+    let mut staged = 0;
+    for rel in relative {
+        if rel.is_empty()
+            || rel.contains("..")
+            || rel.starts_with('/')
+            || rel.starts_with('\\')
+            || rel.contains('\\')
+        {
+            continue;
+        }
+        let src = keg.join(rel);
+        if !src.is_file() {
+            eprintln!(
+                "maca: warning: cask font {} is not in the archive",
+                src.display()
+            );
+            continue;
+        }
+        let Some(name) = src.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !valid_component(name) {
+            continue;
+        }
+        std::fs::create_dir_all(&dest_dir)?;
+        let dest = dest_dir.join(name);
+        if dest.exists() {
+            continue;
+        }
+        stage_one_font(&dest_dir, &src, &dest)?;
+        staged += 1;
+    }
+    Ok(staged)
+}
+
+fn stage_one_font(dest_dir: &Path, src: &Path, dest: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let target = path_from(dest_dir, src);
+        std::os::unix::fs::symlink(&target, dest)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = dest_dir;
+        std::fs::copy(src, dest)?;
+        Ok(())
+    }
+}
+
+/// `target` as a path relative to `base_dir`, for a symlink stored in that
+/// directory.
+#[cfg(unix)]
+fn path_from(base_dir: &Path, target: &Path) -> PathBuf {
+    let base: Vec<_> = base_dir.components().collect();
+    let tgt: Vec<_> = target.components().collect();
+    let mut shared = 0;
+    while shared < base.len() && shared < tgt.len() && base[shared] == tgt[shared] {
+        shared += 1;
+    }
+    let mut out = PathBuf::new();
+    for _ in shared..base.len() {
+        out.push("..");
+    }
+    for c in &tgt[shared..] {
+        out.push(c.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 /// Create `<prefix>/bin` symlink for a single-binary custom install.
 pub fn link_single_binary(binary: &Path, name: &str, prefix: &Path) -> Result<PathBuf> {
     config::ensure_dirs(prefix)?;
@@ -1062,6 +1165,45 @@ mod tests {
         let unlinked = unlink_share(&cellar, &prefix).unwrap();
         assert_eq!(unlinked, 1);
         assert!(!prefix.join("share/man/man1/foo.1").exists());
+
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn staged_fonts_link_into_the_prefix_and_unlink() {
+        let temp = std::env::temp_dir().join(format!("maca-test-font-{}", std::process::id()));
+        let cellar = temp.join("cellar/pkg/1.0.0");
+        let prefix = temp.join("prefix");
+        std::fs::create_dir_all(&cellar).unwrap();
+        std::fs::write(cellar.join("Inter.ttf"), b"font-a").unwrap();
+        std::fs::create_dir_all(cellar.join("nested")).unwrap();
+        std::fs::write(cellar.join("nested/Already.otf"), b"font-b").unwrap();
+        std::fs::write(cellar.join("nope"), b"x").unwrap();
+
+        let staged = stage_font_files(
+            &cellar,
+            &[
+                "Inter.ttf".into(),
+                "nested/Already.otf".into(),
+                "../nope".into(),
+                "missing.ttf".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(staged, 2);
+        assert!(cellar.join("share/fonts/Inter.ttf").exists());
+        assert!(cellar.join("share/fonts/Already.otf").exists());
+        assert!(!prefix.join("share/fonts/nope").exists());
+
+        let linked = link_share(&cellar, &prefix).unwrap();
+        assert!(linked.iter().any(|p| p.ends_with("Inter.ttf")));
+        assert!(prefix.join("share/fonts/Inter.ttf").exists());
+        assert!(prefix.join("share/fonts/Already.otf").exists());
+
+        let unlinked = unlink_share(&cellar, &prefix).unwrap();
+        assert!(unlinked >= 2);
+        assert!(!prefix.join("share/fonts/Inter.ttf").exists());
+        assert!(!prefix.join("share/fonts/Already.otf").exists());
 
         let _ = std::fs::remove_dir_all(&temp);
     }

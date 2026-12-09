@@ -510,16 +510,22 @@ impl RubyFormula {
         }
         let version = self.full_version()?;
         let mut files = serde_json::Map::new();
-        if let Some(root) = &self.bottle_root
-            && !root.to_ascii_lowercase().contains("ghcr.io")
-        {
+        if let Some(root) = &self.bottle_root {
             for (tag, sha) in &self.bottles {
-                let rebuild = if self.rebuild > 0 {
-                    format!(".{}", self.rebuild)
+                let url = if let Some(root) = ghcr_root(root) {
+                    // The layer digest Homebrew publishes is the bottle file's
+                    // own SHA-256 (`sh.brew.bottle.digest` on the image index).
+                    ghcr_blob_url(root, base_name, sha)
+                } else if root.to_ascii_lowercase().contains("ghcr.io") {
+                    continue;
                 } else {
-                    String::new()
+                    let rebuild = if self.rebuild > 0 {
+                        format!(".{}", self.rebuild)
+                    } else {
+                        String::new()
+                    };
+                    format!("{root}/{base_name}-{version}.{tag}.bottle{rebuild}.tar.gz")
                 };
-                let url = format!("{root}/{base_name}-{version}.{tag}.bottle{rebuild}.tar.gz");
                 if !custom::mirror_url_allowed(&url) {
                     return Err(Error::Unsupported(format!(
                         "formula {base_name} names an insecure bottle url ({url}); https is required"
@@ -563,6 +569,199 @@ impl RubyFormula {
         }
         (!self.source_blockers.is_empty()).then(|| self.source_blockers.join("; "))
     }
+}
+
+// ---------------------------------------------------------------------------
+// GitHub Packages bottles
+// ---------------------------------------------------------------------------
+
+const GHCR_INDEX_ACCEPT: &str = "application/vnd.oci.image.index.v1+json";
+
+/// `https://ghcr.io/v2/<org>/<repo>` with no blob or manifest suffix.
+fn ghcr_root(root: &str) -> Option<&str> {
+    let root = root.trim_end_matches('/');
+    let lower = root.to_ascii_lowercase();
+    if lower.starts_with("https://ghcr.io/v2/")
+        && !lower.contains("/blobs/")
+        && !lower.contains("/manifests/")
+    {
+        Some(root)
+    } else {
+        None
+    }
+}
+
+/// Homebrew's image name: `@` separates a versioned formula, `+` is not a
+/// legal image-name character.
+fn image_formula_name(formula: &str) -> String {
+    formula.replace('@', "/").replace('+', "x")
+}
+
+fn ghcr_blob_url(root: &str, formula: &str, digest: &str) -> String {
+    format!(
+        "{root}/{}/blobs/sha256:{digest}",
+        image_formula_name(formula)
+    )
+}
+
+/// The image-index tag Homebrew pushes: `1.8.2`, or `1.8.2-1` when the
+/// bottle was rebuilt.
+fn ghcr_image_tag(version: &str, rebuild: u32) -> String {
+    if rebuild > 0 {
+        format!("{version}-{rebuild}")
+    } else {
+        version.to_string()
+    }
+}
+
+/// `org.opencontainers.image.ref.name` on one platform's descriptor.
+fn ghcr_ref_name(version: &str, tag: &str, rebuild: u32) -> String {
+    if rebuild > 0 {
+        format!("{version}.{tag}.{rebuild}")
+    } else {
+        format!("{version}.{tag}")
+    }
+}
+
+fn sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The bottle-file digest an OCI image index records for `tag`, if it has one.
+pub fn bottle_digest_from_index(
+    index: &serde_json::Value,
+    version: &str,
+    rebuild: u32,
+    tag: &str,
+) -> Option<String> {
+    let want = ghcr_ref_name(version, tag, rebuild);
+    let list = index.get("manifests")?.as_array()?;
+    list.iter().find_map(|manifest| {
+        let ann = manifest.get("annotations")?;
+        if ann
+            .get("org.opencontainers.image.ref.name")
+            .and_then(|v| v.as_str())
+            != Some(want.as_str())
+        {
+            return None;
+        }
+        let digest = ann.get("sh.brew.bottle.digest").and_then(|v| v.as_str())?;
+        sha256_hex(digest).then(|| digest.to_string())
+    })
+}
+
+/// Replace formula-constructed blob URLs with the digests the index names.
+/// A tag the index does not list is dropped: that host has no bottle.
+fn apply_index_digests(
+    files: &mut serde_json::Map<String, serde_json::Value>,
+    index: &serde_json::Value,
+    root: &str,
+    formula: &str,
+    version: &str,
+    rebuild: u32,
+) {
+    if index.get("manifests").and_then(|v| v.as_array()).is_none() {
+        return;
+    }
+    let tags: Vec<String> = files.keys().cloned().collect();
+    for tag in tags {
+        match bottle_digest_from_index(index, version, rebuild, &tag) {
+            Some(digest) => {
+                let url = ghcr_blob_url(root, formula, &digest);
+                files.insert(tag, serde_json::json!({ "url": url, "sha256": digest }));
+            }
+            None => {
+                files.remove(&tag);
+            }
+        }
+    }
+}
+
+fn ghcr_token_endpoint() -> String {
+    std::env::var("MACA_GHCR_TOKEN_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://ghcr.io/token".to_string())
+}
+
+async fn ghcr_anonymous_token(scope: &str) -> Result<String> {
+    let url = format!("{}?service=ghcr.io&scope={scope}", ghcr_token_endpoint());
+    let bytes = install::download(&url).await?;
+    #[derive(Deserialize)]
+    struct TokenResp {
+        token: String,
+    }
+    let resp: TokenResp = serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Network(format!("decoding GHCR token: {e}")))?;
+    Ok(resp.token)
+}
+
+/// When the formula's bottles are on GHCR, ask the image index which tags
+/// exist and use those digests. A failed lookup keeps the formula checksums:
+/// Homebrew publishes each blob at `sha256:<bottle sha256>`, which is what
+/// [`RubyFormula::to_api_json`] already wrote.
+async fn align_ghcr_bottles(
+    doc: &RubyFormula,
+    formula: &str,
+    json: &mut serde_json::Value,
+) -> Result<()> {
+    let Some(root) = doc.bottle_root.as_deref().and_then(ghcr_root) else {
+        return Ok(());
+    };
+    let Some(files) = json
+        .pointer_mut("/bottle/stable/files")
+        .and_then(|v| v.as_object_mut())
+    else {
+        return Ok(());
+    };
+    if files.is_empty() {
+        return Ok(());
+    }
+    let version = doc.full_version()?;
+    let image = image_formula_name(formula);
+    let manifest_url = format!(
+        "{root}/{image}/manifests/{}",
+        ghcr_image_tag(&version, doc.rebuild)
+    );
+    let repo = manifest_url
+        .strip_prefix("https://ghcr.io/v2/")
+        .and_then(|rest| rest.split_once("/manifests/"))
+        .map(|(repo, _)| repo.trim_matches('/').to_string())
+        .filter(|repo| !repo.is_empty());
+    let Some(repo) = repo else {
+        return Ok(());
+    };
+    let scope = format!("repository:{repo}:pull");
+    let index = match ghcr_anonymous_token(&scope).await {
+        Ok(token) => {
+            match install::download_with_accept(&manifest_url, Some(&token), GHCR_INDEX_ACCEPT)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    tracing::warn!(
+                        "ghcr manifest {manifest_url} failed ({e}); using the formula checksum as the blob digest"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(
+                "ghcr token for {repo} failed ({e}); using the formula checksum as the blob digest"
+            );
+            return Ok(());
+        }
+    };
+    let index: serde_json::Value = match serde_json::from_slice(&index) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("ghcr manifest {manifest_url} was not JSON ({e})");
+            return Ok(());
+        }
+    };
+    apply_index_digests(files, &index, root, formula, &version, doc.rebuild);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -702,7 +901,9 @@ impl TapBackend {
                 req.trim()
             )));
         }
-        let wants_source = opts.build_from_source || !has_bottle(&fetched.json);
+        let mut json = fetched.json;
+        align_ghcr_bottles(&fetched.doc, &fetched.spec.formula, &mut json).await?;
+        let wants_source = opts.build_from_source || !has_bottle(&json);
         if wants_source && let Some(why) = fetched.doc.source_build_refusal() {
             return Err(Error::Unsupported(format!(
                 "{} has no bottle for this host and cannot be built from source: {why}",
@@ -712,7 +913,7 @@ impl TapBackend {
         crate::brew::BrewBackend::with_tap(
             &fetched.spec.ledger_name(),
             &fetched.spec.formula,
-            fetched.json,
+            json,
         )?
         .install_tap_formula(opts)
         .await
@@ -881,12 +1082,72 @@ end
     }
 
     #[test]
-    fn a_ghcr_bottle_root_yields_no_bottle() {
-        let f = parse_formula(
-            "class A < Formula\n  url \"https://x.test/a-1.0.tar.gz\"\n  bottle do\n    root_url \"https://ghcr.io/v2/o/t\"\n    sha256 arm64_sonoma: \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"\n  end\nend\n",
+    fn a_ghcr_bottle_root_becomes_a_blob_url() {
+        let sha = "e".repeat(64);
+        let f = parse_formula(&format!(
+            "class A < Formula\n  url \"https://x.test/a-1.0.tar.gz\"\n  bottle do\n    root_url \"https://ghcr.io/v2/o/t\"\n    sha256 arm64_sonoma: \"{sha}\"\n  end\nend\n",
+        ));
+        let json = f.to_api_json("php@8.4", "o--r--php@8.4").unwrap();
+        assert_eq!(
+            json["bottle"]["stable"]["files"]["arm64_sonoma"]["url"],
+            format!("https://ghcr.io/v2/o/t/php/8.4/blobs/sha256:{sha}")
         );
-        let json = f.to_api_json("a", "o--r--a").unwrap();
-        assert!(!has_bottle(&json));
+        assert_eq!(
+            json["bottle"]["stable"]["files"]["arm64_sonoma"]["sha256"],
+            sha
+        );
+    }
+
+    #[test]
+    fn an_image_index_selects_one_tag_and_drops_a_missing_one() {
+        let sha = "a".repeat(64);
+        let other = "b".repeat(64);
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [
+                {
+                    "digest": format!("sha256:{other}"),
+                    "annotations": {
+                        "org.opencontainers.image.ref.name": "1.8.2.arm64_golden_gate.1",
+                        "sh.brew.bottle.digest": sha
+                    }
+                },
+                {
+                    "annotations": {
+                        "org.opencontainers.image.ref.name": "1.8.2.arm64_tahoe.1",
+                        "sh.brew.bottle.digest": other
+                    }
+                }
+            ]
+        });
+        assert_eq!(
+            bottle_digest_from_index(&index, "1.8.2", 1, "arm64_golden_gate").as_deref(),
+            Some(sha.as_str())
+        );
+        assert_eq!(bottle_digest_from_index(&index, "1.8.2", 1, "sonoma"), None);
+        let mut files = serde_json::Map::new();
+        files.insert(
+            "arm64_golden_gate".into(),
+            serde_json::json!({"url": "old", "sha256": other}),
+        );
+        files.insert(
+            "sonoma".into(),
+            serde_json::json!({"url": "old-intel", "sha256": other}),
+        );
+        apply_index_digests(
+            &mut files,
+            &index,
+            "https://ghcr.io/v2/homebrew/core",
+            "jq",
+            "1.8.2",
+            1,
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files["arm64_golden_gate"]["url"],
+            format!("https://ghcr.io/v2/homebrew/core/jq/blobs/sha256:{sha}")
+        );
+        assert!(files.get("sonoma").is_none());
     }
 
     #[test]

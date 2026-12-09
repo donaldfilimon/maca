@@ -11,7 +11,26 @@
 
 use crate::{Error, Result};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+/// Format the error returned when `hdiutil attach` fails, giving a clearer
+/// explanation when the disk image requires accepting an interactive license
+/// agreement (SLA/EULA).
+fn attach_error_message(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("sla")
+        || lower.contains("license")
+        || lower.contains("agreement")
+        || lower.contains("eula")
+    {
+        return format!(
+            "the disk image requires accepting a software license agreement, \
+             which maca does not accept non-interactively: {trimmed}"
+        );
+    }
+    format!("hdiutil could not mount the disk image: {trimmed}")
+}
 
 /// A mounted disk image, detached when dropped so that no error path leaves a
 /// volume mounted.
@@ -34,13 +53,13 @@ impl Mount {
             .arg("-mountpoint")
             .arg(point)
             .arg(image)
+            .stdin(Stdio::null())
             .output()
             .map_err(|e| Error::Other(anyhow::anyhow!("could not run hdiutil: {e}")))?;
         if !out.status.success() {
-            return Err(Error::Other(anyhow::anyhow!(
-                "hdiutil could not mount the disk image: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let msg = attach_error_message(&stderr);
+            return Err(Error::Other(anyhow::Error::msg(msg)));
         }
         Ok(Self {
             point: point.to_path_buf(),
@@ -55,7 +74,7 @@ impl Mount {
         }
         for attempt in 0..4 {
             let mut cmd = Command::new("hdiutil");
-            cmd.arg("detach").arg(&self.point);
+            cmd.arg("detach").arg(&self.point).stdin(Stdio::null());
             if attempt == 3 {
                 cmd.arg("-force");
             }
@@ -103,6 +122,7 @@ fn ditto(from: &Path, to: &Path) -> Result<()> {
     let out = Command::new("ditto")
         .arg(from)
         .arg(to)
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| Error::Other(anyhow::anyhow!("could not run ditto: {e}")))?;
     if out.status.success() {
@@ -149,6 +169,7 @@ pub fn fill_from_pkg(bytes: &[u8], work: &Path, keg: &Path) -> Result<()> {
         .arg("--expand-full")
         .arg(&pkg)
         .arg(&expanded)
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| Error::Other(anyhow::anyhow!("could not run pkgutil: {e}")))?;
     if !out.status.success() {
@@ -297,5 +318,37 @@ mod tests {
             )]
         );
         std::fs::remove_dir_all(&keg).ok();
+    }
+
+    #[test]
+    fn attach_error_message_keeps_default_format_for_ordinary_failures() {
+        assert_eq!(
+            attach_error_message("  hdiutil: attach failed - corrupt image\n"),
+            "hdiutil could not mount the disk image: hdiutil: attach failed - corrupt image"
+        );
+    }
+
+    #[test]
+    fn attach_error_message_flags_license_agreements_case_insensitively() {
+        for sample in [
+            "  hdiutil: attach failed - SLA not accepted\n",
+            "Software License required",
+            "must accept the Agreement to mount",
+            "EULA declined\n",
+        ] {
+            let msg = attach_error_message(sample);
+            assert!(
+                msg.contains("software license agreement"),
+                "expected license guidance for {sample:?}, got: {msg}"
+            );
+            assert!(
+                msg.contains("non-interactively"),
+                "expected non-interactive note for {sample:?}, got: {msg}"
+            );
+            assert!(
+                msg.ends_with(sample.trim()),
+                "expected trimmed stderr in message for {sample:?}, got: {msg}"
+            );
+        }
     }
 }
