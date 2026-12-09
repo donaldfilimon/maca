@@ -9,8 +9,8 @@
 //! command exit.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
+use crate::sandbox;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +79,12 @@ pub fn build(
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
+    // Cargo and pip fetch dependencies, which `strict` forbids.
+    sandbox::check_policy(
+        sandbox::policy(),
+        matches!(system, BuildSystem::Cargo | BuildSystem::Python),
+        &format!("{keg} ({} build)", system.name()),
+    )?;
     let log = log_path(&format!("{keg}-{}", system.name()));
     let mut log_file = std::fs::File::create(&log)?;
     std::fs::create_dir_all(dest)?;
@@ -91,12 +97,14 @@ pub fn build(
                 "./configure",
                 &[format!("--prefix={prefix}")],
                 source_dir,
+                dest,
             )? && run_logged(
                 &mut log_file,
                 "make",
                 &["-j".into(), job_flag.clone()],
                 source_dir,
-            )? && run_logged(&mut log_file, "make", &["install".into()], source_dir)?
+                dest,
+            )? && run_logged(&mut log_file, "make", &["install".into()], source_dir, dest)?
         }
         BuildSystem::CMake => {
             run_logged(
@@ -110,16 +118,19 @@ pub fn build(
                     format!("-DCMAKE_INSTALL_PREFIX={prefix}"),
                 ],
                 source_dir,
+                dest,
             )? && run_logged(
                 &mut log_file,
                 "cmake",
                 &["--build".into(), "build".into()],
                 source_dir,
+                dest,
             )? && run_logged(
                 &mut log_file,
                 "cmake",
                 &["--install".into(), "build".into()],
                 source_dir,
+                dest,
             )?
         }
         BuildSystem::Meson => {
@@ -128,16 +139,19 @@ pub fn build(
                 "meson",
                 &["setup".into(), "build".into(), format!("--prefix={prefix}")],
                 source_dir,
+                dest,
             )? && run_logged(
                 &mut log_file,
                 "meson",
                 &["compile".into(), "-C".into(), "build".into()],
                 source_dir,
+                dest,
             )? && run_logged(
                 &mut log_file,
                 "meson",
                 &["install".into(), "-C".into(), "build".into()],
                 source_dir,
+                dest,
             )?
         }
         BuildSystem::Make => {
@@ -146,11 +160,13 @@ pub fn build(
                 "make",
                 &["-j".into(), job_flag.clone(), format!("PREFIX={prefix}")],
                 source_dir,
+                dest,
             )? && run_logged(
                 &mut log_file,
                 "make",
                 &["install".into(), format!("PREFIX={prefix}")],
                 source_dir,
+                dest,
             )?
         }
         BuildSystem::Cargo => run_logged(
@@ -164,6 +180,7 @@ pub fn build(
                 prefix.clone(),
             ],
             source_dir,
+            dest,
         )?,
         BuildSystem::Python => run_logged(
             &mut log_file,
@@ -177,6 +194,7 @@ pub fn build(
                 prefix.clone(),
             ],
             source_dir,
+            dest,
         )?,
     };
     if !status {
@@ -195,11 +213,15 @@ pub fn build(
 
 /// Run a custom command list (custom backend `build_steps`), stopping on the
 /// first failure. Each step is split on whitespace (no shell).
+///
+/// `needs_network` is the entry's declaration that its steps fetch
+/// something; `--sandbox strict` refuses such an entry.
 pub fn run_steps(
     source_dir: &Path,
     dest: &Path,
     steps: &[String],
     jobs: usize,
+    needs_network: bool,
 ) -> Result<BuildResult> {
     // `jobs` is currently unused by custom steps.
     let _ = jobs;
@@ -208,6 +230,11 @@ pub fn run_steps(
         .unwrap_or_default()
         .to_string_lossy()
         .to_string();
+    sandbox::check_policy(
+        sandbox::policy(),
+        needs_network,
+        &format!("{name} (custom build steps)"),
+    )?;
     let log = log_path(&format!("{name}-custom"));
     let mut log_file = std::fs::File::create(&log)?;
     std::fs::create_dir_all(dest)?;
@@ -220,7 +247,7 @@ pub fn run_steps(
         let Some((program, args)) = words.split_first() else {
             continue;
         };
-        if !run_logged(&mut log_file, program, args, source_dir)? {
+        if !run_logged(&mut log_file, program, args, source_dir, dest)? {
             return Err(Error::Other(anyhow::anyhow!(
                 "build step failed: {step}; see {}",
                 log.display()
@@ -285,23 +312,38 @@ pub fn split_words(s: &str) -> Vec<String> {
     out
 }
 
-fn run_logged(log: &mut std::fs::File, program: &str, args: &[String], cwd: &Path) -> Result<bool> {
+fn run_logged(
+    log: &mut std::fs::File,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    dest: &Path,
+) -> Result<bool> {
     use std::io::Write;
+    let policy = sandbox::policy();
     writeln!(
         log,
-        "+ cd {} && {program} {}",
+        "+ [sandbox {}] cd {} && {program} {}",
+        policy.name(),
         cwd.display(),
         args.join(" ")
     )?;
     log.flush()?;
-    let status = Command::new(program)
-        .args(args)
+    let tmp = sandbox::PrivateTmp::new()?;
+    let scope = sandbox::Scope {
+        source_dir: cwd,
+        dest,
+    };
+    let status = sandbox::command(policy, program, args, &scope, tmp.path())?
         .current_dir(cwd)
         // A build must not see the caller's environment. API tokens, a private
         // GOPROXY, or a `CFLAGS` left over from something else would make two
         // builds of the same source differ, and leak into the log.
         .env_clear()
         .envs(build_env())
+        // Under a sandbox policy the build gets a private temp dir (and, when
+        // strict, a private HOME) instead of the caller's.
+        .envs(sandbox::extra_env(policy, tmp.path()))
         .status();
     match status {
         Ok(s) => {
@@ -412,7 +454,7 @@ mod tests {
             "cp hello {{prefix}}/helper.sh".to_string(),
             "{{prefix}}/helper.sh".to_string(),
         ];
-        run_steps(&src, &dest, &steps, 1).expect("program word should expand {{prefix}}");
+        run_steps(&src, &dest, &steps, 1, false).expect("program word should expand {{prefix}}");
         assert!(src.join("ran-helper").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -443,7 +485,7 @@ mod tests {
             "mkdir -p {{prefix}}/bin".to_string(),
             "cp hello {{prefix}}/bin/hello".to_string(),
         ];
-        run_steps(&src, &dest, &steps, 1).expect("steps should succeed");
+        run_steps(&src, &dest, &steps, 1, false).expect("steps should succeed");
         assert!(dest.join("bin/hello").exists());
         let _ = std::fs::remove_dir_all(&base);
     }

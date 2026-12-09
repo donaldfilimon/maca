@@ -2224,3 +2224,158 @@ fn e2e_tap_refuses_formulae_it_cannot_read() {
     let text = sb.fails(&["install", "acme/tools/missing", "--no-snapshot"]);
     assert!(text.contains("not found"), "{text}");
 }
+
+/// True when `sandbox-exec` works here (it does not inside another sandbox).
+#[cfg(target_os = "macos")]
+fn sandbox_exec_usable() -> bool {
+    Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Register a custom entry `name` whose build runs `install.sh <keg>`.
+#[cfg(target_os = "macos")]
+fn add_built_package(sb: &Sandbox, name: &str, install_sh: &str, extra: &[&str]) {
+    let source = tarball(&[
+        (&format!("{name}-src/install.sh"), 0o755, install_sh),
+        (
+            &format!("{name}-src/tool.sh"),
+            0o755,
+            &format!("#!/bin/sh\necho {name}-built\n"),
+        ),
+    ]);
+    let mut routes = HashMap::new();
+    routes.insert(format!("/{name}.tar.gz"), source.clone());
+    let base = serve(routes);
+    let url = format!("{base}/{name}.tar.gz");
+    let sha = sha256(&source);
+    let mut args = vec![
+        "custom",
+        "add",
+        "--name",
+        name,
+        "--version",
+        "1.0",
+        "--url",
+        &url,
+        "--sha256",
+        &sha,
+        "--build-step",
+        "sh install.sh {{prefix}}",
+    ];
+    args.extend_from_slice(extra);
+    sb.ok(&args);
+}
+
+const INSTALL_TOOL: &str =
+    "mkdir -p \"$1/bin\"\ncp tool.sh \"$1/bin/tool\"\nchmod 755 \"$1/bin/tool\"\n";
+
+/// A confined build cannot write outside its source tree, keg and temp dir;
+/// the same build with the sandbox off can.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_confined_build_cannot_write_outside_the_keg() {
+    if !sandbox_exec_usable() {
+        eprintln!("skipped: sandbox-exec is not usable in this environment");
+        return;
+    }
+    let sb = Sandbox::new("sandbox-write");
+    let escape = sb.home.join("escaped.txt");
+    let script = format!(
+        "set -e\necho escaped > '{}'\n{INSTALL_TOOL}",
+        escape.display()
+    );
+    add_built_package(&sb, "escaper", &script, &[]);
+
+    // Default policy (confined): the write is denied, the install fails and
+    // rolls back.
+    let text = sb.fails(&["install", "escaper", "--backend", "custom", "--no-snapshot"]);
+    assert!(text.contains("build step failed"), "{text}");
+    assert!(
+        !escape.exists(),
+        "the sandbox let a build write outside the keg"
+    );
+    assert!(sb.installed_version("escaper").is_none());
+    assert!(!sb.prefix().join("cellar/escaper").exists());
+
+    // With the sandbox off the same build succeeds and does write there.
+    let (ok, text) = sb.run(&[
+        "--sandbox",
+        "off",
+        "install",
+        "escaper",
+        "--backend",
+        "custom",
+        "--no-snapshot",
+    ]);
+    assert!(ok, "{text}");
+    assert!(escape.exists());
+    assert_eq!(sb.exec("tool"), "escaper-built");
+
+    // A bad policy is an error, not a silent default.
+    let text = sb.fails(&["--sandbox", "paranoid", "list"]);
+    assert!(text.contains("paranoid"), "{text}");
+}
+
+/// `strict` denies the network; `confined` allows it; an entry that declares
+/// it needs the network is refused under `strict` before anything runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn e2e_strict_build_has_no_network_and_confined_has() {
+    if !sandbox_exec_usable() {
+        eprintln!("skipped: sandbox-exec is not usable in this environment");
+        return;
+    }
+    let mut routes = HashMap::new();
+    routes.insert("/ping".to_string(), b"pong".to_vec());
+    let net = serve(routes);
+    let sb = Sandbox::new("sandbox-net");
+    let script =
+        format!("set -e\n/usr/bin/curl -sf --max-time 5 {net}/ping > /dev/null\n{INSTALL_TOOL}");
+    add_built_package(&sb, "netter", &script, &[]);
+
+    let text = sb.ok(&["install", "netter", "--backend", "custom", "--no-snapshot"]);
+    assert!(text.contains("installed 1 package"), "{text}");
+    assert_eq!(sb.exec("tool"), "netter-built");
+    sb.ok(&["remove", "netter", "--no-snapshot"]);
+
+    let text = sb.fails(&[
+        "--sandbox",
+        "strict",
+        "install",
+        "netter",
+        "--backend",
+        "custom",
+        "--no-snapshot",
+    ]);
+    assert!(text.contains("build step failed"), "{text}");
+    assert!(sb.installed_version("netter").is_none());
+
+    // Declared network use is refused up front under strict.
+    add_built_package(&sb, "declared", &script, &["--needs-network"]);
+    let text = sb.fails(&[
+        "--sandbox",
+        "strict",
+        "install",
+        "declared",
+        "--backend",
+        "custom",
+        "--no-snapshot",
+    ]);
+    assert!(text.contains("needs the network"), "{text}");
+
+    // Strict still builds something that needs no network.
+    add_built_package(&sb, "offline", INSTALL_TOOL, &[]);
+    let (ok, text) = sb.run(&[
+        "--sandbox",
+        "strict",
+        "install",
+        "offline",
+        "--backend",
+        "custom",
+        "--no-snapshot",
+    ]);
+    assert!(ok, "{text}");
+    assert_eq!(sb.exec("tool"), "offline-built");
+}

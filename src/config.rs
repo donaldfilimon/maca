@@ -39,6 +39,9 @@ pub struct Config {
     /// GitHub `owner/repo` used by `maca self-update`.
     #[serde(default)]
     pub update_repo: Option<String>,
+    /// Source build sandbox policy: off, confined (default) or strict.
+    #[serde(default)]
+    pub sandbox: Option<String>,
     /// Where `--link-apps` links cask `.app` bundles. Empty => `~/Applications`.
     #[serde(default)]
     pub apps_dir: Option<PathBuf>,

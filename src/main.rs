@@ -60,6 +60,14 @@ struct Cli {
     /// Concurrent install jobs for multi-package commands.
     #[arg(long, global = true, default_value_t = 4)]
     jobs: usize,
+
+    /// How much of the machine a source build may touch: `off`; `confined`
+    /// (default; macOS: writes only to the build, the keg and tool caches);
+    /// `strict` (macOS only: also no network, private HOME; refuses builds
+    /// that fetch dependencies). Also `MACA_SANDBOX` and `sandbox` in
+    /// config.toml.
+    #[arg(long, global = true, value_name = "POLICY")]
+    sandbox: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -298,6 +306,10 @@ enum CustomCommands {
         /// Build steps run in the extracted source tree. Repeatable.
         #[arg(long = "build-step")]
         build_step: Vec<String>,
+        /// The build steps fetch something over the network (refused under
+        /// `--sandbox strict`).
+        #[arg(long)]
+        needs_network: bool,
         #[arg(long, default_value = "")]
         description: String,
         #[arg(long, default_value = "")]
@@ -411,6 +423,10 @@ async fn main() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
+    if let Err(e) = apply_sandbox(cli.sandbox.as_deref()) {
+        eprintln!("maca: {e}");
+        std::process::exit(1);
+    }
     match run(cli).await {
         Ok(()) => std::process::exit(0),
         Err(e) => {
@@ -418,6 +434,15 @@ async fn main() {
             std::process::exit(1);
         }
     }
+}
+
+/// Resolve and install the source-build sandbox policy for this process.
+fn apply_sandbox(flag: Option<&str>) -> Result<()> {
+    let cfg = config::Config::load()?;
+    let env = std::env::var("MACA_SANDBOX").ok();
+    let policy = maca::sandbox::resolve(flag, env.as_deref(), cfg.sandbox.as_deref())?;
+    maca::sandbox::set_policy(policy);
+    Ok(())
 }
 
 struct Ctx {
@@ -1421,6 +1446,7 @@ fn cmd_custom(ctx: &Ctx, action: CustomCommands) -> Result<()> {
             platform,
             kind,
             build_step,
+            needs_network,
             description,
             homepage,
         } => {
@@ -1462,6 +1488,7 @@ fn cmd_custom(ctx: &Ctx, action: CustomCommands) -> Result<()> {
                 homepage,
                 artifacts,
                 build_steps: build_step,
+                needs_network,
                 history: Vec::new(),
             });
             reg.save_local()?;

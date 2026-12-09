@@ -20,6 +20,7 @@ pub mod insight;
 pub mod install;
 pub mod lock;
 pub mod mach_o;
+pub mod sandbox;
 pub mod selfupdate;
 pub mod snapshot;
 pub mod source;

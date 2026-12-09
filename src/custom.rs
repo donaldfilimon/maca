@@ -59,6 +59,10 @@ pub struct Entry {
     /// source archive and built instead of being linked directly.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_steps: Vec<String>,
+    /// The build steps fetch something over the network. `--sandbox strict`
+    /// refuses to run such an entry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_network: bool,
     /// Earlier versions of this package, newest first, kept when `custom add`
     /// registers a different version of an existing name. They are what
     /// `--version`, groups and lockfiles can ask for; `version` above stays
@@ -408,23 +412,27 @@ impl CustomBackend {
             // A same-version reinstall builds over the live keg; a failure
             // then must not delete what was already installed.
             let keg_existed = cellar.exists();
-            let built =
-                match source::run_steps(&source_dir, &cellar, &entry.build_steps, opts.jobs.max(1))
-                {
-                    Ok(b) => b,
-                    Err(e) => {
-                        // Steps install straight into the keg; a failed build
-                        // must not leave a partial new one that looks installed.
-                        if !keg_existed {
-                            let _ = std::fs::remove_dir_all(&cellar);
-                            if let Some(name_dir) = cellar.parent() {
-                                let _ = std::fs::remove_dir(name_dir);
-                            }
+            let built = match source::run_steps(
+                &source_dir,
+                &cellar,
+                &entry.build_steps,
+                opts.jobs.max(1),
+                entry.needs_network,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    // Steps install straight into the keg; a failed build
+                    // must not leave a partial new one that looks installed.
+                    if !keg_existed {
+                        let _ = std::fs::remove_dir_all(&cellar);
+                        if let Some(name_dir) = cellar.parent() {
+                            let _ = std::fs::remove_dir(name_dir);
                         }
-                        let _ = std::fs::remove_dir_all(&scratch);
-                        return Err(e);
                     }
-                };
+                    let _ = std::fs::remove_dir_all(&scratch);
+                    return Err(e);
+                }
+            };
             let linked = link_all_bins(&cellar, &opts.prefix)?;
             let _ = install::link_share(&cellar, &opts.prefix);
             state::upsert_record(state::record_with_kind(
@@ -558,6 +566,7 @@ mod tests {
             homepage: String::new(),
             artifacts,
             build_steps: vec![],
+            needs_network: false,
             history: vec![],
         }
     }
@@ -658,6 +667,7 @@ mod tests {
             homepage: String::new(),
             artifacts: BTreeMap::new(),
             build_steps: vec![],
+            needs_network: false,
             history: vec![],
         });
         let backend = CustomBackend { registry: reg };
@@ -715,6 +725,7 @@ mod mirror_tests {
                 homepage: String::new(),
                 artifacts,
                 build_steps: vec![],
+                needs_network: false,
                 history: vec![],
             });
         }
