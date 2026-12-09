@@ -647,7 +647,7 @@ async fn cmd_search(ctx: &Ctx, query: &str, limit: usize, json: bool) -> Result<
             }
             BackendKind::Aqua => maca::aqua::AquaBackend::new().search(query, limit).await?,
             BackendKind::Tap => maca::tap::TapBackend::new().search(query, limit).await?,
-            BackendKind::Auto => unreachable!(),
+            BackendKind::Auto => backend::search_all(query, limit).await,
         }
     };
     let all = maca::insight::rank_packages(query, all);
@@ -789,7 +789,10 @@ async fn install_many(ctx: &Ctx, packages: &[String], opts: &InstallOptions) -> 
         let version = opts.version.clone();
         let link_apps = opts.link_apps;
         handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.expect("semaphore closed");
+            let _permit = sem
+                .acquire()
+                .await
+                .map_err(|_| Error::Other(anyhow::anyhow!("the install queue was closed")))?;
             let opts = InstallOptions {
                 dry_run: dry,
                 prefix: ctx_prefix.clone(),
@@ -1086,6 +1089,37 @@ async fn cmd_doctor(ctx: &Ctx) -> Result<()> {
             println!("  [WARN] build tool '{tool}' not found on PATH (needed for source builds)");
             warnings += 1;
         }
+    }
+
+    // 4b. Source-build sandbox (see `maca::sandbox`).
+    {
+        let policy = maca::sandbox::policy();
+        if policy == maca::sandbox::Policy::Off || maca::sandbox::available() {
+            passes += 1;
+        } else if cfg!(target_os = "macos") {
+            println!(
+                "  [WARN] sandbox policy is '{}' but sandbox-exec does not work here; \
+                 source builds run unconfined (strict refuses them)",
+                policy.name()
+            );
+            warnings += 1;
+        } else if policy == maca::sandbox::Policy::Strict {
+            println!(
+                "  [WARN] sandbox policy 'strict' cannot be enforced on this OS; source builds are refused"
+            );
+            warnings += 1;
+        } else {
+            passes += 1;
+        }
+        println!(
+            "  sandbox: {} ({})",
+            policy.name(),
+            if maca::sandbox::available() {
+                "sandbox-exec available"
+            } else {
+                "no write confinement on this host"
+            }
+        );
     }
 
     // 5. Catalog API Connectivity
@@ -1808,7 +1842,9 @@ async fn cmd_group(ctx: &Ctx, action: GroupCommands) -> Result<()> {
                 let cellar = ctx.cellar.clone();
                 let entry = entry.clone();
                 handles.push(tokio::spawn(async move {
-                    let _permit = sem.acquire().await.expect("semaphore closed");
+                    let _permit = sem.acquire().await.map_err(|_| {
+                        Error::Other(anyhow::anyhow!("the install queue was closed"))
+                    })?;
                     let opts = InstallOptions {
                         dry_run,
                         prefix,
@@ -1982,7 +2018,10 @@ async fn sync_inner(ctx: &Ctx, lock: &group::Lockfile, dry_run: bool, prune: boo
         let cellar = ctx.cellar.clone();
         let entry = entry.clone();
         handles.push(tokio::spawn(async move {
-            let _permit = sem.acquire().await.expect("semaphore closed");
+            let _permit = sem
+                .acquire()
+                .await
+                .map_err(|_| Error::Other(anyhow::anyhow!("the install queue was closed")))?;
             let opts = InstallOptions {
                 dry_run,
                 prefix,
