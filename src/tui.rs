@@ -80,6 +80,8 @@ pub enum KindFilter {
 }
 
 struct App {
+    /// The prefix the TUI works on; the installed list shows only its packages.
+    prefix: std::path::PathBuf,
     tab: Tab,
     installed: Vec<state::Record>,
     groups: Vec<Group>,
@@ -100,9 +102,10 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(prefix: &std::path::Path) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut app = Self {
+            prefix: prefix.to_path_buf(),
             tab: Tab::Installed,
             installed: Vec::new(),
             groups: Vec::new(),
@@ -127,7 +130,7 @@ impl App {
 
     fn reload(&mut self) {
         let ledger = Ledger::load().unwrap_or_default();
-        self.installed = ledger.packages;
+        self.installed = ledger.in_prefix(&self.prefix).cloned().collect();
         self.groups = Group::list().unwrap_or_default();
         self.snapshots = snapshot::list().unwrap_or_default();
         match state::load_pins() {
@@ -227,7 +230,7 @@ pub async fn run(prefix: std::path::PathBuf) -> Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new();
+    let mut app = App::new(&prefix);
     let result = event_loop(&mut terminal, &mut app, &prefix).await;
 
     disable_raw_mode()?;
@@ -531,7 +534,7 @@ fn remove_pkg(prefix: &std::path::Path, name: &str, status: &mut String) {
 /// re-entrant, so that would always report "prefix busy").
 async fn upgrade_pkg(prefix: &std::path::Path, name: &str, status: &mut String) {
     // Version check first, with no lock held (it is a network call).
-    let planned = match crate::backend::plan_upgrade(name).await {
+    let planned = match crate::backend::plan_upgrade(prefix, name).await {
         Ok(Ok(p)) => p,
         Ok(Err(msg)) => {
             *status = msg;

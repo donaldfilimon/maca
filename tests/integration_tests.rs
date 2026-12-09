@@ -1103,14 +1103,10 @@ fn e2e_prefixes_and_snapshot_scopes_stay_isolated() {
     ]);
     let gamma_keg = other.join("cellar/gamma/1.0.0");
     assert!(gamma_keg.is_dir());
-    // The ledger records one install per name, so the same package cannot
-    // also go into this prefix; that is refused rather than orphaning it.
-    let text = sb.fails(&["install", "gamma", "--backend", "custom", "--no-snapshot"]);
-    assert!(
-        text.contains("already installed in another prefix"),
-        "{text}"
-    );
+    // The ledger is per-prefix, so a package installed in the other prefix
+    // does not block, or appear in, this one.
     assert!(!sb.prefix().join("cellar/gamma").exists());
+    assert!(!sb.ok(&["list"]).contains("gamma"));
 
     // A foreign symlink in bin/ (not a link into the cellar) must survive
     // any rollback.
@@ -1168,9 +1164,10 @@ fn e2e_prefixes_and_snapshot_scopes_stay_isolated() {
     assert_eq!(sb.installed_version("gamma").as_deref(), Some("1.0.0"));
     assert_eq!(sb.exec("alpha"), "alpha-1");
 
-    // Removing a package that lives in another prefix is refused.
+    // A package that lives in another prefix is not installed here, so
+    // removing it here finds nothing and leaves the other prefix's keg alone.
     let text = sb.fails(&["remove", "gamma", "--no-snapshot"]);
-    assert!(text.contains("refusing to remove"), "{text}");
+    assert!(text.contains("not installed"), "{text}");
     assert!(gamma_keg.is_dir());
 
     // The same name twice in one command installs once (the registry now
@@ -2378,4 +2375,156 @@ fn e2e_strict_build_has_no_network_and_confined_has() {
     ]);
     assert!(ok, "{text}");
     assert_eq!(sb.exec("tool"), "offline-built");
+}
+
+/// Run `maca` against `prefix` (a second prefix in the same data dir).
+#[cfg(unix)]
+fn run_in(sb: &Sandbox, prefix: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> String {
+    let mut full = vec!["--prefix", prefix.to_str().unwrap()];
+    full.extend_from_slice(args);
+    let (ok, text) = sb.run_env(&full, env);
+    assert!(ok, "maca {full:?} failed:\n{text}");
+    text
+}
+
+/// Two prefixes in one data dir hold different versions of the same package,
+/// each seen only by its own `list`, `upgrade` and `remove`.
+#[cfg(unix)]
+#[test]
+fn e2e_two_prefixes_hold_different_versions_of_one_package() {
+    let a1 = script_tarball("a", "alpha", "alpha-1");
+    let a2 = script_tarball("a", "alpha", "alpha-2");
+    let a3 = script_tarball("a", "alpha", "alpha-3");
+    let mut routes = HashMap::new();
+    routes.insert("/a1".to_string(), a1.clone());
+    routes.insert("/a2".to_string(), a2.clone());
+    routes.insert("/a3".to_string(), a3.clone());
+    let base = serve(routes);
+    let sb = Sandbox::new("twoprefix");
+    let other = sb.home.join("other-prefix");
+
+    sb.add("alpha", "1.0.0", &format!("{base}/a1"), &sha256(&a1));
+    sb.ok(&["install", "alpha", "--backend", "custom"]);
+    sb.add("alpha", "2.0.0", &format!("{base}/a2"), &sha256(&a2));
+    run_in(
+        &sb,
+        &other,
+        &["install", "alpha", "--backend", "custom"],
+        &[],
+    );
+
+    // Two records, one per prefix, and each prefix runs its own version.
+    let ledger: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(sb.home.join("installed.json")).unwrap())
+            .unwrap();
+    let versions: Vec<String> = ledger["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["name"] == "alpha")
+        .map(|p| p["version"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(versions.len(), 2, "{ledger}");
+    assert_eq!(sb.exec("alpha"), "alpha-1");
+    let other_alpha = Command::new(other.join("bin/alpha")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&other_alpha.stdout).trim(),
+        "alpha-2"
+    );
+
+    // `list` shows only the prefix it runs in.
+    let here = sb.ok(&["list"]);
+    assert!(here.contains("1.0.0") && !here.contains("2.0.0"), "{here}");
+    let there = run_in(&sb, &other, &["list"], &[]);
+    assert!(
+        there.contains("2.0.0") && !there.contains("1.0.0"),
+        "{there}"
+    );
+
+    // Upgrading one prefix leaves the other alone.
+    sb.add("alpha", "3.0.0", &format!("{base}/a3"), &sha256(&a3));
+    run_in(&sb, &other, &["upgrade", "--no-snapshot"], &[]);
+    let other_alpha = Command::new(other.join("bin/alpha")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&other_alpha.stdout).trim(),
+        "alpha-3"
+    );
+    assert_eq!(sb.exec("alpha"), "alpha-1");
+    let here = sb.ok(&["list"]);
+    assert!(here.contains("1.0.0") && !here.contains("3.0.0"), "{here}");
+
+    // Removing it from one prefix leaves the other installed and working.
+    run_in(&sb, &other, &["remove", "alpha", "--no-snapshot"], &[]);
+    assert!(!other.join("cellar/alpha").exists());
+    assert_eq!(sb.exec("alpha"), "alpha-1");
+    assert!(sb.ok(&["list"]).contains("alpha"));
+    sb.ok(&["remove", "alpha", "--no-snapshot"]);
+    assert!(sb.installed_version("alpha").is_none());
+}
+
+/// Prefixes that share one cellar keep their own records; a keg is deleted
+/// only when the last record that uses it goes.
+#[cfg(unix)]
+#[test]
+fn e2e_prefixes_sharing_a_cellar_keep_separate_records_and_share_kegs() {
+    let a1 = script_tarball("a", "alpha", "alpha-1");
+    let a2 = script_tarball("a", "alpha", "alpha-2");
+    let mut routes = HashMap::new();
+    routes.insert("/a1".to_string(), a1.clone());
+    routes.insert("/a2".to_string(), a2.clone());
+    let base = serve(routes);
+    let sb = Sandbox::new("sharedcellar");
+    let shared = sb.home.join("shared-cellar");
+    let env = [("MACA_CELLAR", shared.to_str().unwrap())];
+    let one = sb.home.join("prefix-one");
+    let two = sb.home.join("prefix-two");
+
+    sb.add("alpha", "1.0.0", &format!("{base}/a1"), &sha256(&a1));
+    run_in(
+        &sb,
+        &one,
+        &["install", "alpha", "--backend", "custom"],
+        &env,
+    );
+    sb.add("alpha", "2.0.0", &format!("{base}/a2"), &sha256(&a2));
+    run_in(
+        &sb,
+        &two,
+        &["install", "alpha", "--backend", "custom"],
+        &env,
+    );
+    assert!(shared.join("alpha/1.0.0").is_dir() && shared.join("alpha/2.0.0").is_dir());
+    let out = |p: &std::path::Path| {
+        let o = Command::new(p.join("bin/alpha")).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    assert_eq!(out(&one), "alpha-1");
+    assert_eq!(out(&two), "alpha-2");
+    assert!(run_in(&sb, &one, &["list"], &env).contains("1.0.0"));
+    assert!(!run_in(&sb, &one, &["list"], &env).contains("2.0.0"));
+
+    // Removing from `one` deletes its own keg (nobody else uses it) and
+    // leaves prefix two's keg, link and record alone.
+    run_in(&sb, &one, &["remove", "alpha", "--no-snapshot"], &env);
+    assert!(!shared.join("alpha/1.0.0").exists());
+    assert!(shared.join("alpha/2.0.0").is_dir());
+    assert_eq!(out(&two), "alpha-2");
+
+    // A keg two prefixes both use survives until the last of them removes it.
+    run_in(
+        &sb,
+        &one,
+        &["install", "alpha", "--backend", "custom"],
+        &env,
+    );
+    assert_eq!(out(&one), "alpha-2");
+    run_in(&sb, &one, &["remove", "alpha", "--no-snapshot"], &env);
+    assert!(
+        shared.join("alpha/2.0.0").is_dir(),
+        "prefix two still uses it"
+    );
+    assert_eq!(out(&two), "alpha-2");
+    assert!(!one.join("bin/alpha").exists());
+    run_in(&sb, &two, &["remove", "alpha", "--no-snapshot"], &env);
+    assert!(!shared.join("alpha").exists());
 }

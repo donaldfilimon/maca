@@ -53,6 +53,7 @@ pub struct SnapshotManifest {
 /// (other prefixes sharing this data dir, unselected packages) is never
 /// copied, deleted or rewritten.
 struct Scope<'a> {
+    prefix: &'a Path,
     cellar_root: &'a Path,
     selected: Option<&'a [String]>,
 }
@@ -63,9 +64,16 @@ impl Scope<'_> {
             .is_none_or(|s| s.iter().any(|n| n.eq_ignore_ascii_case(name)))
     }
 
-    /// A ledger record is in scope if its keg is in this cellar.
+    /// A ledger record is in scope if it is installed for this prefix: the
+    /// prefix it was recorded for or, for an older record, the one whose
+    /// cellar holds its keg.
     fn has_record(&self, r: &state::Record) -> bool {
-        config::path_under(&r.cellar, self.cellar_root) && self.has_name(&r.name)
+        let here = if r.prefix.as_os_str().is_empty() {
+            config::path_under(&r.cellar, self.cellar_root)
+        } else {
+            r.prefix == config::prefix_key(self.prefix)
+        };
+        here && self.has_name(&r.name)
     }
 
     /// A path inside `cellar/<name>/...` is in scope if `<name>` is.
@@ -145,6 +153,7 @@ pub fn create(prefix: &Path, reason: &str, only: &[String]) -> Result<SnapshotMa
     let selected_names: Option<Vec<String>> =
         (!only.is_empty()).then(|| only.iter().map(|n| n.to_ascii_lowercase()).collect());
     let scope = Scope {
+        prefix,
         cellar_root: &cellar_root,
         selected: selected_names.as_deref(),
     };
@@ -264,6 +273,7 @@ pub fn restore(id: &str, prefix: &Path) -> Result<SnapshotManifest> {
         .map_err(|e| Error::Config(format!("parse snapshot ledger: {e}")))?;
     let cellar_root = config::cellar_dir(prefix);
     let scope = Scope {
+        prefix,
         cellar_root: &cellar_root,
         selected: manifest.selected.as_deref(),
     };
@@ -613,6 +623,7 @@ mod tests {
     fn scope_limits_by_prefix_and_selection() {
         let root = Path::new("/p/cellar");
         let all = Scope {
+            prefix: Path::new("/p"),
             cellar_root: root,
             selected: None,
         };
@@ -620,6 +631,7 @@ mod tests {
         assert!(!all.has_path(Path::new("/q/cellar/jq/1.0")));
         let picked = ["jq".to_string()];
         let only = Scope {
+            prefix: Path::new("/p"),
             cellar_root: root,
             selected: Some(&picked),
         };

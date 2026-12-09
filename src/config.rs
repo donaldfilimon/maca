@@ -209,6 +209,46 @@ fn project_value(
     Ok(None)
 }
 
+/// `path` made absolute and resolved through symlinks as far as it exists, so
+/// the same directory gets the same spelling whether or not it exists yet
+/// (`/var` is `/private/var` on macOS).
+pub fn real_path(path: &std::path::Path) -> PathBuf {
+    if let Ok(p) = path.canonicalize() {
+        return p;
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match (absolute.parent(), absolute.file_name()) {
+        (Some(parent), Some(name)) if parent != absolute => real_path(parent).join(name),
+        _ => absolute,
+    }
+}
+
+/// The cellar this process works on (it can sit outside the prefix: a shared
+/// cellar). Set once by the CLI.
+static ACTIVE_CELLAR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn set_active_cellar(cellar: &std::path::Path) {
+    if let Ok(mut c) = ACTIVE_CELLAR.lock() {
+        *c = Some(cellar.to_path_buf());
+    }
+}
+
+/// True when `keg` is inside `prefix`'s own cellar or the cellar this
+/// process was told to use. Deleting anything else is refused.
+pub fn keg_is_ours(keg: &std::path::Path, prefix: &std::path::Path) -> bool {
+    path_under(keg, &cellar_dir(prefix))
+        || ACTIVE_CELLAR
+            .lock()
+            .ok()
+            .and_then(|c| c.clone())
+            .is_some_and(|c| path_under(keg, &c))
+}
+
+/// The spelling under which a prefix is recorded in the ledger.
+pub fn prefix_key(prefix: &std::path::Path) -> PathBuf {
+    real_path(prefix)
+}
+
 /// True when `path` lies inside `root`. Compared as written first, then with
 /// both sides resolved, so a prefix reached through a symlink still matches.
 pub fn path_under(path: &std::path::Path, root: &std::path::Path) -> bool {

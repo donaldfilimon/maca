@@ -170,17 +170,9 @@ pub fn profile(writable: &[PathBuf], deny_network: bool) -> Result<String> {
     Ok(out)
 }
 
-/// `path` resolved through symlinks as far as it exists (the sandbox matches
-/// real paths; `/var` is `/private/var` on macOS).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn real(path: &Path) -> PathBuf {
-    if let Ok(p) = path.canonicalize() {
-        return p;
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) if parent != path => real(parent).join(name),
-        _ => path.to_path_buf(),
-    }
+    crate::config::real_path(path)
 }
 
 /// Tool caches a confined build may write under `$HOME`: compilers and

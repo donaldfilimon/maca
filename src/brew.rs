@@ -363,7 +363,7 @@ fn unwind_failed_keg(prefix: &std::path::Path, name: &str, keg: &std::path::Path
     }
     let previous = state::Ledger::load()
         .ok()
-        .and_then(|l| l.get(name).cloned())
+        .and_then(|l| l.get_in(name, prefix).cloned())
         .filter(|r| r.cellar != keg && r.cellar.is_dir());
     if let Some(prev) = previous {
         let _ = install::link_opt(&prev.name, &prev.version, &prev.cellar, prefix);
@@ -953,11 +953,10 @@ impl BrewBackend {
                 // Provided by the OS; not a maca-managed dependency.
                 continue;
             }
-            if let Some(r) = ledger.get(dep) {
-                // A dependency recorded for another prefix is not usable here.
-                if r.cellar.exists() && !crate::config::path_under(&r.cellar, &opts.keg_root()) {
-                    return Err(state::elsewhere_error(dep, r));
-                }
+            // Installed for this prefix already. One installed for another
+            // prefix does not count: the ledger is per-prefix, so the
+            // dependency is installed here too (a shared keg is reused).
+            if ledger.get_in(dep, &opts.prefix).is_some() {
                 continue;
             }
             tracing::info!("installing dependency {dep} for {normalized}");

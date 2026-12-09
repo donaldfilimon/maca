@@ -185,11 +185,8 @@ pub fn lock_path(prefix: &std::path::Path) -> PathBuf {
 pub fn write_lock(prefix: &std::path::Path) -> Result<Lockfile> {
     let ledger = crate::state::Ledger::load()?;
     // Only this prefix's packages: the ledger is shared by every prefix.
-    let cellar_root = crate::config::cellar_dir(prefix);
     let packages = ledger
-        .packages
-        .iter()
-        .filter(|r| crate::config::path_under(&r.cellar, &cellar_root))
+        .in_prefix(prefix)
         .map(|r| LockEntry {
             name: r.name.clone(),
             version: r.version.clone(),

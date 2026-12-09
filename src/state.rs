@@ -29,6 +29,50 @@ pub struct Record {
     /// a locked package needs them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// The prefix this package is installed for (see [`config::prefix_key`]).
+    /// Empty in records written before the ledger was per-prefix; those
+    /// belong to the prefix whose cellar holds their keg.
+    #[serde(default, skip_serializing_if = "PathBuf::as_os_str_is_empty")]
+    pub prefix: PathBuf,
+}
+
+trait PathBufExt {
+    fn as_os_str_is_empty(&self) -> bool;
+}
+
+impl PathBufExt for PathBuf {
+    fn as_os_str_is_empty(&self) -> bool {
+        self.as_os_str().is_empty()
+    }
+}
+
+impl Record {
+    /// True when this record is installed for `prefix`: its recorded prefix,
+    /// or for an older record the prefix whose cellar holds its keg.
+    pub fn in_prefix(&self, prefix: &std::path::Path) -> bool {
+        if self.prefix.as_os_str().is_empty() {
+            config::path_under(&self.cellar, &config::cellar_dir(prefix))
+        } else {
+            self.prefix == config::prefix_key(prefix)
+        }
+    }
+
+    /// `cellar/<name>/<version>` → `cellar`.
+    fn keg_root(&self) -> Option<&std::path::Path> {
+        self.cellar.parent().and_then(|p| p.parent())
+    }
+
+    /// True when `other` is the same package in the same prefix: the same
+    /// name, and the same recorded prefix, or (when either record predates
+    /// recorded prefixes) the same cellar.
+    pub fn same_slot(&self, other: &Record) -> bool {
+        self.name == other.name
+            && if !self.prefix.as_os_str().is_empty() && !other.prefix.as_os_str().is_empty() {
+                self.prefix == other.prefix
+            } else {
+                self.keg_root() == other.keg_root()
+            }
+    }
 }
 
 fn default_kind() -> crate::group::Kind {
@@ -57,23 +101,45 @@ impl Ledger {
         crate::install::atomic_write(&path, text.as_bytes())
     }
 
-    pub fn get(&self, name: &str) -> Option<&Record> {
-        self.packages.iter().find(|r| r.name == name)
+    /// The record for `name` installed for `prefix`.
+    pub fn get_in(&self, name: &str, prefix: &std::path::Path) -> Option<&Record> {
+        self.packages
+            .iter()
+            .find(|r| r.name == name && r.in_prefix(prefix))
     }
 
+    /// The records installed for `prefix`.
+    pub fn in_prefix<'a>(
+        &'a self,
+        prefix: &'a std::path::Path,
+    ) -> impl Iterator<Item = &'a Record> + 'a {
+        self.packages.iter().filter(move |r| r.in_prefix(prefix))
+    }
+
+    /// Insert `rec`, replacing the record of the same package in the same
+    /// prefix; a record of that name in another prefix is left alone.
     pub fn upsert(&mut self, rec: Record) {
-        if let Some(existing) = self.packages.iter_mut().find(|r| r.name == rec.name) {
+        if let Some(existing) = self.packages.iter_mut().find(|r| r.same_slot(&rec)) {
             *existing = rec;
         } else {
             self.packages.push(rec);
         }
-        self.packages.sort_by(|a, b| a.name.cmp(&b.name));
+        self.packages
+            .sort_by(|a, b| a.name.cmp(&b.name).then(a.prefix.cmp(&b.prefix)));
     }
 
-    pub fn remove(&mut self, name: &str) -> bool {
+    /// Remove `name`'s record for `prefix`.
+    pub fn remove_in(&mut self, name: &str, prefix: &std::path::Path) -> bool {
         let before = self.packages.len();
-        self.packages.retain(|r| r.name != name);
+        self.packages
+            .retain(|r| !(r.name == name && r.in_prefix(prefix)));
         self.packages.len() != before
+    }
+
+    /// How many records point at the keg directory `keg` (a keg in a shared
+    /// cellar can serve more than one prefix).
+    pub fn keg_users(&self, keg: &std::path::Path) -> usize {
+        self.packages.iter().filter(|r| r.cellar == keg).count()
     }
 }
 
@@ -119,6 +185,7 @@ pub fn record(name: &str, version: &str, backend: &str, cellar: PathBuf) -> Reco
         installed_at: now_rfc3339(),
         kind: crate::group::Kind::App,
         depends_on: Vec::new(),
+        prefix: PathBuf::new(),
     }
 }
 
@@ -167,47 +234,42 @@ impl DataLock {
     }
 }
 
-/// The ledger holds one record per package name for the whole data dir, so
-/// a package can be installed in only one prefix per `MACA_HOME`. Returns the
-/// existing record when `name` is installed in a prefix other than the one
-/// whose cellar is `cellar_root`.
-pub fn installed_elsewhere(name: &str, cellar_root: &std::path::Path) -> Result<Option<Record>> {
-    Ok(Ledger::load()?
-        .get(name)
-        .filter(|r| r.cellar.exists() && !config::path_under(&r.cellar, cellar_root))
-        .cloned())
+/// The prefix this process works on. Records written by an install are
+/// stamped with it, so the ledger knows which prefix each package is for.
+static CURRENT_PREFIX: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Set the prefix new records are stamped with (the CLI does this once).
+pub fn set_prefix(prefix: &std::path::Path) {
+    if let Ok(mut current) = CURRENT_PREFIX.lock() {
+        *current = Some(config::prefix_key(prefix));
+    }
 }
 
-pub fn elsewhere_error(name: &str, existing: &Record) -> crate::Error {
-    crate::Error::Unsupported(format!(
-        "{name} is already installed in another prefix ({}); a data dir records one install per package, so use a separate MACA_HOME for a second prefix",
-        existing.cellar.display()
-    ))
+fn current_prefix() -> Option<PathBuf> {
+    CURRENT_PREFIX.lock().ok().and_then(|p| p.clone())
 }
 
-pub fn upsert_record(rec: Record) -> Result<()> {
+/// Insert or replace the record of `rec`'s package in its prefix. A record
+/// with no prefix is stamped with [`set_prefix`]'s; a package of the same
+/// name in another prefix is a different record.
+pub fn upsert_record(mut rec: Record) -> Result<()> {
+    if rec.prefix.as_os_str().is_empty()
+        && let Some(prefix) = current_prefix()
+    {
+        rec.prefix = prefix;
+    }
     with_ledger_lock(|| {
         let mut ledger = Ledger::load()?;
-        // Backstop for every install path: never overwrite a record that
-        // belongs to a keg in another prefix (that would orphan it).
-        if let Some(existing) = ledger.get(&rec.name) {
-            let root_of =
-                |p: &std::path::Path| p.parent().and_then(|n| n.parent()).map(PathBuf::from);
-            if existing.cellar.exists()
-                && root_of(&existing.cellar).is_some_and(|r| !config::path_under(&rec.cellar, &r))
-            {
-                return Err(elsewhere_error(&rec.name, existing));
-            }
-        }
         ledger.upsert(rec);
         ledger.save()
     })
 }
 
-pub fn remove_record(name: &str) -> Result<bool> {
+/// Remove `name`'s record for `prefix`.
+pub fn remove_record(name: &str, prefix: &std::path::Path) -> Result<bool> {
     with_ledger_lock(|| {
         let mut ledger = Ledger::load()?;
-        let removed = ledger.remove(name);
+        let removed = ledger.remove_in(name, prefix);
         ledger.save()?;
         Ok(removed)
     })
@@ -257,15 +319,74 @@ pub fn record_with_kind(
 mod tests {
     use super::*;
 
+    fn rec(name: &str, version: &str, keg: &str, prefix: &str) -> Record {
+        let mut r = record(name, version, "custom", PathBuf::from(keg));
+        r.prefix = if prefix.is_empty() {
+            PathBuf::new()
+        } else {
+            config::prefix_key(std::path::Path::new(prefix))
+        };
+        r
+    }
+
     #[test]
-    fn ledger_upsert_replaces() {
+    fn upsert_replaces_the_same_package_in_the_same_prefix_only() {
         let mut l = Ledger::default();
-        l.upsert(record("jq", "1.8", "brew", PathBuf::from("/tmp/a")));
-        l.upsert(record("jq", "1.9", "brew", PathBuf::from("/tmp/b")));
+        // Records with no prefix (written before the ledger was per-prefix)
+        // are the same slot when their kegs share a cellar.
+        l.upsert(rec("jq", "1.8", "/pa/cellar/jq/1.8", ""));
+        l.upsert(rec("jq", "1.9", "/pa/cellar/jq/1.9", ""));
         assert_eq!(l.packages.len(), 1);
-        assert_eq!(l.get("jq").unwrap().version, "1.9");
-        assert!(l.remove("jq"));
-        assert!(l.get("jq").is_none());
+        assert_eq!(l.packages[0].version, "1.9");
+        // The same name in another cellar is another prefix's record.
+        l.upsert(rec("jq", "2.0", "/pb/cellar/jq/2.0", ""));
+        assert_eq!(l.packages.len(), 2);
+        assert_eq!(
+            l.get_in("jq", std::path::Path::new("/pa")).unwrap().version,
+            "1.9"
+        );
+        assert_eq!(
+            l.get_in("jq", std::path::Path::new("/pb")).unwrap().version,
+            "2.0"
+        );
+        assert!(l.get_in("jq", std::path::Path::new("/pc")).is_none());
+        assert!(l.remove_in("jq", std::path::Path::new("/pa")));
+        assert_eq!(l.packages.len(), 1);
+        assert!(!l.remove_in("jq", std::path::Path::new("/pa")));
+    }
+
+    #[test]
+    fn two_prefixes_can_hold_different_versions_in_one_shared_cellar() {
+        let mut l = Ledger::default();
+        l.upsert(rec("jq", "1.0", "/s/cellar/jq/1.0", "/pa"));
+        l.upsert(rec("jq", "2.0", "/s/cellar/jq/2.0", "/pb"));
+        l.upsert(rec("jq", "1.1", "/s/cellar/jq/1.1", "/pa"));
+        assert_eq!(l.packages.len(), 2);
+        let pa = std::path::Path::new("/pa");
+        let pb = std::path::Path::new("/pb");
+        assert_eq!(l.get_in("jq", pa).unwrap().version, "1.1");
+        assert_eq!(l.get_in("jq", pb).unwrap().version, "2.0");
+        assert_eq!(l.in_prefix(pa).count(), 1);
+        // A keg two records point at is in use by both.
+        l.upsert(rec("tree", "1", "/s/cellar/tree/1", "/pa"));
+        l.upsert(rec("tree", "1", "/s/cellar/tree/1", "/pb"));
+        assert_eq!(l.keg_users(std::path::Path::new("/s/cellar/tree/1")), 2);
+        assert_eq!(l.keg_users(std::path::Path::new("/s/cellar/jq/2.0")), 1);
+    }
+
+    #[test]
+    fn an_old_ledger_without_prefixes_still_loads_and_scopes_by_cellar() {
+        let json = r#"{"packages":[{"name":"jq","version":"1.7","backend":"brew","cellar":"/pa/cellar/jq/1.7"}]}"#;
+        let l: Ledger = serde_json::from_str(json).unwrap();
+        assert!(l.packages[0].prefix.as_os_str().is_empty());
+        assert!(l.get_in("jq", std::path::Path::new("/pa")).is_some());
+        assert!(l.get_in("jq", std::path::Path::new("/pb")).is_none());
+        // And a record with no prefix serialises without the field.
+        assert!(
+            !serde_json::to_string(&l.packages[0])
+                .unwrap()
+                .contains("prefix")
+        );
     }
 
     #[test]

@@ -501,6 +501,9 @@ impl Ctx {
                 })
             })
             .unwrap_or_else(|| config::cellar_dir(&resolved_prefix));
+        // New ledger records are stamped with this prefix.
+        state::set_prefix(&resolved_prefix);
+        config::set_active_cellar(&resolved_cellar);
         Ok(Self {
             prefix: resolved_prefix,
             cellar: resolved_cellar,
@@ -583,7 +586,7 @@ async fn run(cli: Cli) -> Result<()> {
             opts.link_apps = link_apps;
             cmd_install(&ctx, &packages, &opts).await
         }
-        Commands::List { kind, json } => cmd_list(kind, json),
+        Commands::List { kind, json } => cmd_list(&ctx.prefix, kind, json),
         Commands::Upgrade {
             package,
             no_snapshot,
@@ -595,7 +598,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Doctor => cmd_doctor(&ctx).await,
         Commands::Shellenv { shell } => cmd_shellenv(&ctx, &shell),
         Commands::Completions { shell } => cmd_completions(shell),
-        Commands::Outdated { json } => cmd_outdated(json).await,
+        Commands::Outdated { json } => cmd_outdated(&ctx.prefix, json).await,
         Commands::Clean {
             all,
             keep_snapshots,
@@ -618,7 +621,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Cli { action } => cmd_kind(&ctx, action, Kind::Cli).await,
         Commands::Pin { package, version } => cmd_pin(&ctx, package, version),
         Commands::Unpin { package } => cmd_unpin(&ctx, package),
-        Commands::Why { package } => cmd_why(&package).await,
+        Commands::Why { package } => cmd_why(&ctx.prefix, &package).await,
         Commands::Leaves => cmd_leaves(&ctx),
         Commands::Drift => cmd_drift(&ctx),
         Commands::Gaps { group } => cmd_gaps(&ctx, &group),
@@ -683,7 +686,7 @@ async fn cmd_info(ctx: &Ctx, package: &str, json: bool) -> Result<()> {
     }
     let ledger = state::Ledger::load().ok();
     let pins = state::load_pins()?;
-    if let Some(r) = ledger.as_ref().and_then(|l| l.get(&p.name)) {
+    if let Some(r) = ledger.as_ref().and_then(|l| l.get_in(&p.name, &ctx.prefix)) {
         let is_pinned = pins.contains_key(&p.name);
         println!(
             "installed:   {} (kind: {}, pinned: {})",
@@ -861,11 +864,10 @@ fn maybe_snapshot(
     Ok(Some(m))
 }
 
-fn cmd_list(kind: Option<Kind>, json: bool) -> Result<()> {
+fn cmd_list(prefix: &std::path::Path, kind: Option<Kind>, json: bool) -> Result<()> {
     let ledger = state::Ledger::load()?;
     let rows: Vec<&state::Record> = ledger
-        .packages
-        .iter()
+        .in_prefix(prefix)
         .filter(|r| kind.map(|k| r.kind == k).unwrap_or(true))
         .collect();
     if json {
@@ -1237,9 +1239,9 @@ struct OutdatedPackage {
     pinned: bool,
 }
 
-async fn cmd_outdated(json: bool) -> Result<()> {
+async fn cmd_outdated(prefix: &std::path::Path, json: bool) -> Result<()> {
     let ledger = state::Ledger::load()?;
-    if ledger.packages.is_empty() {
+    if ledger.in_prefix(prefix).next().is_none() {
         if json {
             println!("[]");
         } else {
@@ -1250,7 +1252,7 @@ async fn cmd_outdated(json: bool) -> Result<()> {
     let pins = state::load_pins()?;
     let mut outdated = Vec::new();
     let mut failed: Vec<(String, String)> = Vec::new();
-    for record in &ledger.packages {
+    for record in ledger.in_prefix(prefix) {
         let is_pinned = pins.contains_key(&record.name);
         let latest = match backend::latest_version(&record.backend, &record.name).await {
             Ok(v) => v,
@@ -1623,11 +1625,10 @@ fn display_names(names: &[String]) -> String {
 }
 
 fn prefix_records(prefix: &std::path::Path) -> Result<Vec<state::Record>> {
-    let root = config::cellar_dir(prefix);
     Ok(state::Ledger::load()?
         .packages
         .into_iter()
-        .filter(|r| config::path_under(&r.cellar, &root))
+        .filter(|r| r.in_prefix(prefix))
         .collect())
 }
 
@@ -1953,11 +1954,10 @@ async fn sync_inner(ctx: &Ctx, lock: &group::Lockfile, dry_run: bool, prune: boo
     let ledger = state::Ledger::load()?;
     // The ledger is shared by every prefix; sync only ever looks at, and
     // prunes, packages installed in this one.
-    let cellar_root = config::cellar_dir(&ctx.prefix);
     let here: Vec<&state::Record> = ledger
         .packages
         .iter()
-        .filter(|r| config::path_under(&r.cellar, &cellar_root))
+        .filter(|r| r.in_prefix(&ctx.prefix))
         .collect();
     let installed_here = |name: &str| {
         here.iter()
@@ -2046,11 +2046,7 @@ async fn sync_inner(ctx: &Ctx, lock: &group::Lockfile, dry_run: bool, prune: boo
                 }
             }
         }
-        for pkg in ledger
-            .packages
-            .iter()
-            .filter(|r| config::path_under(&r.cellar, &cellar_root))
-        {
+        for pkg in ledger.packages.iter().filter(|r| r.in_prefix(&ctx.prefix)) {
             if keep.contains(&pkg.name.to_ascii_lowercase()) {
                 continue;
             }
@@ -2096,7 +2092,7 @@ async fn cmd_kind(ctx: &Ctx, action: KindCommands, kind: Kind) -> Result<()> {
             packages,
             no_snapshot,
         } => cmd_remove(ctx, &packages, no_snapshot),
-        KindCommands::List => cmd_list(Some(kind), false),
+        KindCommands::List => cmd_list(&ctx.prefix, Some(kind), false),
     }
 }
 
@@ -2105,7 +2101,7 @@ fn cmd_pin(ctx: &Ctx, package: String, version: Option<String>) -> Result<()> {
     let _state = state::state_lock()?; // pins.json is shared by every prefix
     let ledger = state::Ledger::load()?;
     let record = ledger
-        .get(&package)
+        .get_in(&package, &ctx.prefix)
         .cloned()
         .ok_or_else(|| Error::NotFound(format!("package '{package}' is not installed")))?;
     // A pin holds the installed version. Pinning to some other version would
@@ -2140,11 +2136,11 @@ fn cmd_unpin(ctx: &Ctx, package: String) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_why(package: &str) -> Result<()> {
+async fn cmd_why(prefix: &std::path::Path, package: &str) -> Result<()> {
     let ledger = state::Ledger::load()?;
     let mut dependents = Vec::new();
     let mut unknown = Vec::new();
-    for record in &ledger.packages {
+    for record in ledger.in_prefix(prefix) {
         if record.name == package {
             continue;
         }

@@ -389,16 +389,6 @@ pub async fn install_with_backend(
     opts: &InstallOptions,
 ) -> Result<InstallOutcome> {
     let kind = BackendKind::from_str_lossy(backend);
-    // A tap formula is recorded under its ledger name, not the spec.
-    let recorded = match kind {
-        BackendKind::Tap => crate::tap::ledger_name(name).unwrap_or_else(|| name.to_string()),
-        _ => name.to_string(),
-    };
-    if let Some(existing) =
-        state::installed_elsewhere(&recorded, &config::cellar_dir(&opts.prefix))?
-    {
-        return Err(state::elsewhere_error(&recorded, &existing));
-    }
     // A requested version under `auto` has nowhere to go: falling through
     // could install a different backend's current version, and the caller
     // would have no way to tell the request was ignored.
@@ -449,21 +439,26 @@ async fn auto_install(name: &str, opts: &InstallOptions) -> Result<InstallOutcom
 pub fn remove_with_prefix(prefix: &std::path::Path, name: &str) -> Result<()> {
     let ledger = state::Ledger::load()?;
     let record = ledger
-        .get(name)
+        .get_in(name, prefix)
         .cloned()
         .ok_or_else(|| crate::Error::NotFound(format!("package '{name}' is not installed")))?;
     // Only the keg the ledger records is removed; `upgrade` reclaims the
     // previous version itself, so nothing else under `cellar/<name>` is ours
-    // to delete.
-    remove_keg(prefix, &record.cellar)?;
-    if let Some(name_dir) = record.cellar.parent() {
-        let _ = std::fs::remove_dir(name_dir); // only if now empty
+    // to delete. A keg another prefix's record still points at (a shared
+    // cellar) keeps its files; only this prefix's links go.
+    if ledger.keg_users(&record.cellar) > 1 {
+        unlink_keg(prefix, &record.cellar);
+    } else {
+        remove_keg(prefix, &record.cellar)?;
+        if let Some(name_dir) = record.cellar.parent() {
+            let _ = std::fs::remove_dir(name_dir); // only if now empty
+        }
     }
     let opt_link = prefix.join("opt").join(name);
     if std::fs::read_link(&opt_link).is_ok_and(|t| !t.exists()) {
         let _ = std::fs::remove_file(&opt_link);
     }
-    state::remove_record(name)?;
+    state::remove_record(name, prefix)?;
     Ok(())
 }
 
@@ -472,19 +467,29 @@ pub fn remove_with_prefix(prefix: &std::path::Path, name: &str) -> Result<()> {
 pub fn remove_keg(prefix: &std::path::Path, keg: &std::path::Path) -> Result<()> {
     // Never delete outside this prefix's cellar, whatever a ledger record or
     // a caller says.
-    if !config::path_under(keg, &config::cellar_dir(prefix)) {
+    if !config::keg_is_ours(keg, prefix) {
         return Err(crate::Error::Unsupported(format!(
             "{} is not inside {}; refusing to remove it",
             keg.display(),
             config::cellar_dir(prefix).display()
         )));
     }
+    unlink_keg(prefix, keg);
+    if keg.is_dir() {
+        std::fs::remove_dir_all(keg)?;
+    }
+    Ok(())
+}
+
+/// Remove the share, app and bin links of `prefix` that point into `keg`,
+/// leaving the keg itself.
+pub fn unlink_keg(prefix: &std::path::Path, keg: &std::path::Path) {
     let _ = install::unlink_share(keg, prefix);
     install::unlink_apps(&config::apps_dir(), keg);
     let bin_dir = config::bin_dir(prefix);
     #[cfg(not(windows))]
-    if bin_dir.exists() {
-        for entry in std::fs::read_dir(&bin_dir)?.flatten() {
+    if let Ok(entries) = std::fs::read_dir(&bin_dir) {
+        for entry in entries.flatten() {
             let link = entry.path();
             if read_link_target(&link).is_ok_and(|t| t.starts_with(keg)) {
                 let _ = std::fs::remove_file(&link);
@@ -504,10 +509,6 @@ pub fn remove_keg(prefix: &std::path::Path, keg: &std::path::Path) -> Result<()>
             }
         }
     }
-    if keg.is_dir() {
-        std::fs::remove_dir_all(keg)?;
-    }
-    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -519,11 +520,12 @@ fn read_link_target(link: &std::path::Path) -> std::io::Result<std::path::PathBu
 /// `Ok(Err(message))` is a finished outcome (pinned, up to date); `Ok(Ok(plan))`
 /// must be passed to [`apply_planned_upgrade`] with the prefix lock held.
 pub async fn plan_upgrade(
+    prefix: &std::path::Path,
     name: &str,
 ) -> Result<std::result::Result<crate::upgrade::Planned, String>> {
     let ledger = state::Ledger::load()?;
     let record = ledger
-        .get(name)
+        .get_in(name, prefix)
         .cloned()
         .ok_or_else(|| crate::Error::NotFound(format!("package '{name}' is not installed")))?;
     if state::is_pinned(&record.name)? {
@@ -569,7 +571,9 @@ pub async fn apply_planned_upgrade(
     // newer (the catalog can change between the check and the install).
     if outcome.cellar_path != record.cellar
         && is_newer_version(&outcome.version, &record.version)
-        && config::path_under(&record.cellar, &config::cellar_dir(prefix))
+        && config::keg_is_ours(&record.cellar, prefix)
+        // A keg another prefix's record still uses stays.
+        && state::Ledger::load()?.keg_users(&record.cellar) == 0
     {
         remove_keg(prefix, &record.cellar)?;
     }

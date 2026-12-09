@@ -17,7 +17,7 @@ use std::path::Path;
 
 use crate::lock::PrefixLock;
 use crate::state::{Ledger, Record};
-use crate::{Error, Result, config};
+use crate::{Error, Result};
 
 /// An upgrade decided in the check phase, tied to the record it came from.
 #[derive(Debug, Clone)]
@@ -58,7 +58,7 @@ pub fn revalidate(
     let Some(now) = ledger
         .packages
         .iter()
-        .find(|r| r.name.eq_ignore_ascii_case(&planned.record.name))
+        .find(|r| r.same_slot(&planned.record))
     else {
         return Err(Stale::Removed);
     };
@@ -119,13 +119,12 @@ fn candidates(
     prefix: &Path,
     only: &HashSet<String>,
 ) -> (Vec<Record>, Vec<String>) {
-    let cellar = config::cellar_dir(prefix);
     let (mut here, mut elsewhere) = (Vec::new(), Vec::new());
     for r in &ledger.packages {
         if !(only.is_empty() || only.contains(&r.name.to_ascii_lowercase())) {
             continue;
         }
-        if config::path_under(&r.cellar, &cellar) {
+        if r.in_prefix(prefix) {
             here.push(r.clone());
         } else {
             elsewhere.push(r.name.clone());
@@ -254,6 +253,7 @@ pub async fn run<E: UpgradeEnv>(env: &E, prefix: &Path, only: &[String]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config;
     use std::cell::RefCell;
     use std::path::PathBuf;
 
@@ -266,6 +266,7 @@ mod tests {
             installed_at: String::new(),
             kind: crate::group::Kind::App,
             depends_on: vec![],
+            prefix: PathBuf::new(),
         }
     }
 

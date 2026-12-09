@@ -369,6 +369,7 @@ mod tests {
             installed_at: String::new(),
             kind: Kind::Cli,
             depends_on: vec![],
+            prefix: PathBuf::new(),
         }
     }
 
