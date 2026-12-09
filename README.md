@@ -504,22 +504,32 @@ yet.
   open and `~/.cargo`, `~/.cache` and `~/Library/Caches` are writable. It
   confines build steps, not what a fetched archive contains. It is not a Nix
   sandbox.
-- **Disk-image and package casks are macOS only, and unverified against many
-  real casks.** A `.dmg` or `.pkg` cask on Linux is refused before download.
-  The macOS path shells out to `hdiutil`, `ditto` and `pkgutil`, which are
-  system tools, not package managers. It is exercised by tests that build their
-  own disk images and packages (`hdiutil`, `pkgbuild`), not by a survey of real
-  casks: images with a
-  licence agreement, nested packages or unusual layouts may fail, and a `.pkg`
-  payload is stored but its installer scripts are never run, so a cask that
-  depends on them will not be set up as the vendor intends. Only the visible
-  top-level entries of a disk image are copied (symlinks such as the
-  `Applications` alias are skipped). `--link-apps` never writes to
-  `/Applications`.
+- **Disk-image and package casks are macOS only.** A `.dmg` or `.pkg` cask on
+  Linux is refused before download. The macOS path shells out to `hdiutil`,
+  `ditto` and `pkgutil`, which are system tools, not package managers. Tests
+  build their own disk images and packages (`hdiutil`, `pkgbuild`). A disk
+  image that presents a software licence agreement is an error: maca does not
+  accept one non-interactively, and `hdiutil`, `ditto` and `pkgutil` are run
+  with a closed stdin. A `.pkg` payload is stored but its installer scripts
+  are never run, so a cask that depends on them will not be set up as the
+  vendor intends. Only the visible top-level entries of a disk image are
+  copied (symlinks such as the `Applications` alias are skipped).
+  `--link-apps` never writes to `/Applications`. Declared font files are
+  linked under `<prefix>/share/fonts`, never into `~/Library/Fonts`. On Intel,
+  a cask variation is used only for the host macOS codename and older
+  releases, so a newer key cannot replace the host artifact; arm64 uses only
+  the exact `arm64_<codename>` key, and Linux only the exact `x86_64_linux` or
+  `arm64_linux` key. Which real casks this has been run against is recorded
+  in `docs/plans/2026-12-09-live-testing.md`.
 - **The tap reader understands a subset of the formula DSL.** It reads the
   declarative lines and the `bottle do` block, and refuses what it cannot
-  express: interpolated urls, conditional `depends_on`, dependencies on other
-  taps, and bottle roots on `ghcr.io`; a source build is refused for formulae
+  express: interpolated urls, conditional `depends_on`, and dependencies on
+  other taps. A bottle `root_url` of `https://ghcr.io/v2/<org>/<repo>` is an
+  OCI blob. Install fetches that formula's image index (tag `version`, or
+  `version-rebuild` when the bottle was rebuilt) and uses
+  `sh.brew.bottle.digest`; a tag the index does not list is omitted, so that
+  host has no bottle. Any other `ghcr.io` root still yields no bottle URL.
+  Search does not call the registry. A source build is refused for formulae
   with resources, patches, `stable` blocks, `on_*` blocks, or no `sha256`. A
   tap formula can ship an older version only if it says so: `--version` must
   equal what the tap publishes. Tap search lists formulae through the GitHub

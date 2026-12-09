@@ -12,8 +12,14 @@ supersedes the "Still open" sections of
 
 ## Delivered
 
-Seven commits on local `main` since `0.1.0-alpha.2` (`59b1dca`). Nothing is
-pushed or tagged.
+Commits on local `main` since `0.1.0-alpha.2` (`59b1dca`). Nothing is pushed
+or tagged. The evidence table below is for `315404a` through the MSRV build.
+Later commits (`fcb7bb4`, `4ef9d77`, `2a61a27`, `bd42fa9`) are not in that
+table until `./check.sh`, `./scripts/cross-check.sh` and
+`./scripts/linux-vm-check.sh arm64` are run again. `bd42fa9` chooses the host
+cask artifact, fetches a `https://ghcr.io/v2/...` tap bottle as an OCI blob,
+and links declared fonts under the prefix share directory. The live installs
+are in [2026-12-09-live-testing.md](2026-12-09-live-testing.md).
 
 - **Text-file placeholder rewrite** (`25fd033`, `src/text_reloc.rs`). The
   `@@HOMEBREW_PREFIX@@`, `@@HOMEBREW_CELLAR@@`, `@@HOMEBREW_REPOSITORY@@` and
@@ -117,9 +123,12 @@ Not started:
 Known limits of what was delivered (also in the README's Limits):
 
 - `sandbox-exec` is deprecated by Apple and macOS only.
-- dmg and pkg casks are macOS only and have been tested against images and
-  packages the tests build, not a range of real casks.
-- The tap parser reads a subset of the formula DSL.
+- dmg and pkg casks are macOS only. A licence agreement is refused and
+  installer scripts never run. Real-cask results are in
+  [2026-12-09-live-testing.md](2026-12-09-live-testing.md).
+- The tap parser reads a subset of the formula DSL. A
+  `https://ghcr.io/v2/...` bottle root is fetched as an OCI blob; any other
+  `ghcr.io` root still yields no bottle.
 - Pins and groups are per data dir, so a pin applies across prefixes by name.
 
 ## Decisions

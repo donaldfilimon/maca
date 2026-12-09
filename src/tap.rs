@@ -12,6 +12,13 @@
 //! Anything the parser cannot express is refused with
 //! `Error::Unsupported` naming the construct; it is never guessed.
 //!
+//! A bottle `root_url` of `https://ghcr.io/v2/<org>/<repo>` is an OCI blob,
+//! not a file URL. Install fetches the image index (tag `version`, or
+//! `version-rebuild` when `rebuild` is greater than zero) and replaces each
+//! bottle checksum with `sh.brew.bottle.digest`. A tag the index does not
+//! list is dropped. Search does not call the registry. Any other `ghcr.io`
+//! root produces no bottle URL.
+//!
 //! # Names
 //!
 //! A formula is addressed as `owner/repo/formula` (three parts, so it can
