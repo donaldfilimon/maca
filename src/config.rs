@@ -34,7 +34,7 @@ pub struct Config {
     #[serde(default)]
     pub default_backend: Option<String>,
     /// Extra custom registry URLs (HTTP) to consult after the local file.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_registry_urls: Vec<String>,
     /// GitHub `owner/repo` used by `maca self-update`.
     #[serde(default)]
@@ -45,6 +45,13 @@ pub struct Config {
     /// Where `--link-apps` links cask `.app` bundles. Empty => `~/Applications`.
     #[serde(default)]
     pub apps_dir: Option<PathBuf>,
+    /// When true, maca checks for its own update before a command, at most
+    /// once per [`Self::auto_update_hours`].
+    #[serde(default)]
+    pub auto_update: Option<bool>,
+    /// Hours between automatic self-update checks. Empty => 24.
+    #[serde(default)]
+    pub auto_update_hours: Option<u64>,
 }
 
 impl Config {

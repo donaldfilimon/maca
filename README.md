@@ -211,6 +211,9 @@ maca clean --all                   # also clean 31 MiB catalog cache
 
 maca self-update --check
 maca self-update
+maca self-update --auto on          # check at most once a day, before a command
+maca self-update --auto status
+maca self-update --auto off
 maca tui                           # interactive terminal UI
 maca doctor                        # diagnostics: prefix, toolchain, network, symlinks
 maca custom add --name hello --version 1.0.0 \
@@ -437,6 +440,17 @@ busy" instead of waiting.
 downloads the asset for the host target, verifies its `.sha256` companion,
 backs up the current binary, and replaces itself. A release without the
 `.sha256` file is refused unless `--force` is given.
+
+`maca self-update --auto on` turns on a daily check (written to `config.toml`
+as `auto_update`; the interval is `auto_update_hours`, default 24). The next
+command other than `self-update`, `shellenv`, or `completions` runs that check
+when `<data>/auto-update.stamp` is older than the interval, then continues.
+A failed check is a warning on stderr and does not fail the command. The
+process that installed an update is still the previous binary; the new one
+is what the next command runs. `MACA_AUTO_UPDATE=on|off` and
+`MACA_AUTO_UPDATE_HOURS` override the config for one process. The check is
+off until you turn it on. `scripts/install.sh` turns it on unless
+`MACA_AUTO_UPDATE` is `0` or `off`.
 
 A stable build tracks the latest stable release. `--prerelease` also
 considers prereleases and picks the highest version among the published,

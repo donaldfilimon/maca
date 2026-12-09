@@ -20,6 +20,7 @@
 //! maca snapshot list
 //! maca snapshot restore <id>
 //! maca self-update
+//! maca self-update --auto on
 //! maca tui
 //! maca doctor
 //! ```
@@ -204,6 +205,9 @@ enum Commands {
         /// Consider prereleases too. A prerelease build does this by default.
         #[arg(long)]
         prerelease: bool,
+        /// Turn the daily check on or off, or print it. Does not download.
+        #[arg(long, value_name = "on|off|status", value_parser = maca::autoupdate::parse_switch_arg)]
+        auto: Option<maca::autoupdate::AutoSwitch>,
     },
     /// Prefix snapshots and rollback.
     Snapshot {
@@ -427,6 +431,11 @@ async fn main() {
         eprintln!("maca: {e}");
         std::process::exit(1);
     }
+    let skip_auto_update = matches!(
+        cli.command,
+        Commands::SelfUpdate { .. } | Commands::Shellenv { .. } | Commands::Completions { .. }
+    );
+    maca::autoupdate::before_command(skip_auto_update).await;
     match run(cli).await {
         Ok(()) => std::process::exit(0),
         Err(e) => {
@@ -609,7 +618,8 @@ async fn run(cli: Cli) -> Result<()> {
             check,
             force,
             prerelease,
-        } => cmd_self_update(check, force, prerelease).await,
+            auto,
+        } => cmd_self_update(check, force, prerelease, auto).await,
         Commands::Snapshot { action } => cmd_snapshot(&ctx, action),
         Commands::Custom { action } => cmd_custom(&ctx, action),
         Commands::Tap { action } => cmd_tap(action),
@@ -1020,6 +1030,7 @@ async fn cmd_doctor(ctx: &Ctx) -> Result<()> {
     );
     println!("  backend: {}", ctx.backend.as_str());
     println!("  jobs: {}", ctx.jobs);
+    println!("  auto-update: {}", maca::autoupdate::summary());
 
     let mut passes = 0usize;
     let mut warnings = 0usize;
@@ -1569,7 +1580,21 @@ fn host_platform_key() -> String {
     format!("{os}-{arch}")
 }
 
-async fn cmd_self_update(check: bool, force: bool, prerelease: bool) -> Result<()> {
+async fn cmd_self_update(
+    check: bool,
+    force: bool,
+    prerelease: bool,
+    auto: Option<maca::autoupdate::AutoSwitch>,
+) -> Result<()> {
+    if let Some(auto) = auto {
+        match auto {
+            maca::autoupdate::AutoSwitch::On => maca::autoupdate::set_enabled(true)?,
+            maca::autoupdate::AutoSwitch::Off => maca::autoupdate::set_enabled(false)?,
+            maca::autoupdate::AutoSwitch::Status => {}
+        }
+        println!("{}", maca::autoupdate::status_line()?);
+        return Ok(());
+    }
     let cfg = config::Config::load()?;
     let repo = maca::selfupdate::repo_from_config(&cfg);
     let prerelease = maca::selfupdate::tracks_prereleases(maca::VERSION, prerelease);

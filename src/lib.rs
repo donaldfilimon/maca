@@ -5,9 +5,10 @@
 //! HTTP APIs directly and never shells out to `brew`, `winget`, `gh` or `aqua`.
 //! Installs download and verify artifacts themselves, and the crate also provides
 //! snapshots with rollback, groups and a reproducibility lockfile, version pins,
-//! self-update and a TUI.
+//! self-update, an optional automatic check, and a TUI.
 
 pub mod aqua;
+pub mod autoupdate;
 pub mod backend;
 pub mod brew;
 pub mod cask_media;

@@ -7,6 +7,15 @@ All notable changes to maca are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- Automatic self-update. `maca self-update --auto on` (also `off` and
+  `status`) writes `auto_update` in `config.toml`. When it is on, a command
+  other than `self-update`, `shellenv`, or `completions` checks for a newer
+  release at most once per `auto_update_hours` (default 24; override with
+  `MACA_AUTO_UPDATE` and `MACA_AUTO_UPDATE_HOURS`) and installs it through the
+  existing self-update path. The attempt is recorded in
+  `<data>/auto-update.stamp` before the request. A failure is a warning; the
+  command still runs. `scripts/install.sh` turns the check on unless
+  `MACA_AUTO_UPDATE` is `0` or `off`. It stays off until enabled.
 - Third-party Homebrew taps: `maca tap add owner/repo [--url <base>]`,
   `tap list`, `tap remove`, and installs as `owner/repo/formula` (recorded as
   `owner--repo--formula`, backend `tap`). Formulae are read with a restricted

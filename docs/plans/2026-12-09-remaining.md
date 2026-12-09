@@ -19,8 +19,10 @@ under the prefix share directory. `d5681c3` sends a `cask:` spec to Homebrew
 under `--backend auto`. The live installs are in
 [2026-12-09-live-testing.md](2026-12-09-live-testing.md). The gates at
 `6f2252f` are in the evidence table. The Rust floor is 1.100.1, and
-`maca tui` is a full-screen console; those gates are the last rows of the
-table. The CI MSRV job was edited to match and has not run.
+`maca tui` is a full-screen console. Automatic self-update
+(`maca self-update --auto`) is in `src/autoupdate.rs`; its gate is the last
+row of the table. The CI MSRV job was edited to match the Rust floor and has
+not run.
 
 - **Text-file placeholder rewrite** (`25fd033`, `src/text_reloc.rs`). The
   `@@HOMEBREW_PREFIX@@`, `@@HOMEBREW_CELLAR@@`, `@@HOMEBREW_REPOSITORY@@` and
@@ -84,6 +86,7 @@ Observed on 2026-12-09 on an Apple M5 Mac (macOS arm64), serialised with
 | `./scripts/linux-vm-check.sh arm64` at `6f2252f` (Ubuntu 24.04, rustc 1.100.1, clean `git archive`) | `check.sh: OK`: 186 unit + 34 integration tests (the macOS-only dmg, pkg and sandbox tests are not compiled there); `maca doctor` 7 passed, 2 warnings, 0 failures (prefix `bin` not on `PATH`, and `patchelf` is not installed in that VM, so no bottle was installed there); packaged `maca-aarch64-unknown-linux-gnu.tar.gz` |
 | Full `./check.sh` on the Rust 1.100.1 and TUI console tree (macOS arm64, rustc 1.100.1) | exit 0: fmt, clippy `-D warnings`, 189 unit + 39 integration tests, `cargo deny` (advisories, bans, licenses, sources ok), release build, `maca doctor` (10 passed, 1 warning, 0 failures). The warning is that the real prefix `bin` is not on `PATH` |
 | `./scripts/cross-check.sh` on that same tree | exit 0: clippy `-D warnings` for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` (compile only) |
+| Full `./check.sh` on the auto-update tree (macOS arm64, rustc 1.100.1) | exit 0: fmt, clippy `-D warnings`, 193 unit + 40 integration tests, `cargo deny` (advisories, bans, licenses, sources ok), release build, `maca doctor` (10 passed, 1 warning, 0 failures; reports `auto-update: off`). The warning is that the real prefix `bin` is not on `PATH`. `./scripts/cross-check.sh` was not run for this change |
 
 The per-milestone commits (`25fd033`, `157b459`, `a2dd52b`, `241bd3b`,
 `d12b157`) each ran their own tests and `clippy -D warnings` before commit.

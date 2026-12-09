@@ -13,6 +13,9 @@
 #                     prerelease when no stable release exists yet)
 #   MACA_INSTALL_DIR  where to put the binary (default: $HOME/.local/bin)
 #   MACA_REPO         owner/repo to download from (default: donaldfilimon/maca)
+#   MACA_AUTO_UPDATE  set to 0 or off to leave the daily check unchanged.
+#                     Otherwise the installed binary turns auto-update on
+#                     (config.toml in MACA_HOME, or ~/.maca).
 set -eu
 
 REPO=${MACA_REPO:-donaldfilimon/maca}
@@ -81,4 +84,19 @@ echo "install.sh: installed $("$DIR/maca" --version) to $DIR/maca"
 case ":$PATH:" in
     *":$DIR:"*) ;;
     *) echo "install.sh: $DIR is not on PATH; add it, then run: eval \"\$(maca shellenv)\"" ;;
+esac
+
+# The binary checks for a newer release at most once a day. An older build
+# has no --auto flag; the install still stands.
+case "$(printf '%s' "${MACA_AUTO_UPDATE:-}" | tr '[:upper:]' '[:lower:]')" in
+    0|off|false|no)
+        echo "install.sh: leaving auto-update unchanged"
+        ;;
+    *)
+        if "$DIR/maca" self-update --auto on >/dev/null; then
+            echo "install.sh: auto-update on (at most once a day, before a command)"
+        else
+            echo "install.sh: binary installed; this build has no 'self-update --auto'" >&2
+        fi
+        ;;
 esac

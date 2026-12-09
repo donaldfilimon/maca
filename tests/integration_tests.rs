@@ -30,6 +30,8 @@ impl TempHome {
         let mut cmd = Command::new(maca_bin());
         cmd.env("MACA_HOME", &self.0)
             .env_remove("MACA_PREFIX")
+            .env_remove("MACA_AUTO_UPDATE")
+            .env_remove("MACA_AUTO_UPDATE_HOURS")
             .env_remove("SHELL");
         cmd
     }
@@ -121,6 +123,81 @@ fn test_clean_command() {
         .unwrap();
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("clean complete"));
+}
+
+#[test]
+fn auto_update_switch_stays_in_the_data_dir_and_a_fresh_stamp_skips_the_check() {
+    let home = TempHome::new("auto");
+    let status = home
+        .cmd()
+        .args(["self-update", "--auto", "status"])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(String::from_utf8_lossy(&status.stdout).contains("auto-update off"));
+
+    let on = home
+        .cmd()
+        .args(["self-update", "--auto", "on"])
+        .output()
+        .unwrap();
+    assert!(
+        on.status.success(),
+        "{}",
+        String::from_utf8_lossy(&on.stderr)
+    );
+    let cfg = std::fs::read_to_string(home.0.join("config.toml")).unwrap();
+    assert!(cfg.contains("auto_update = true"), "{cfg}");
+
+    let attempted = home
+        .cmd()
+        .args(["list"])
+        .env("MACA_GITHUB_API", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert!(
+        attempted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&attempted.stderr)
+    );
+    let err = String::from_utf8_lossy(&attempted.stderr);
+    assert!(err.contains("auto-update"), "{err}");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(home.0.join("auto-update.stamp"), format!("{now}\n")).unwrap();
+    let skipped = home
+        .cmd()
+        .args(["list"])
+        .env("MACA_GITHUB_API", "http://127.0.0.1:1")
+        .output()
+        .unwrap();
+    assert!(skipped.status.success());
+    let err = String::from_utf8_lossy(&skipped.stderr);
+    assert!(!err.contains("auto-update"), "{err}");
+
+    let off = home
+        .cmd()
+        .args(["self-update", "--auto", "off"])
+        .output()
+        .unwrap();
+    assert!(off.status.success());
+    assert!(String::from_utf8_lossy(&off.stdout).contains("auto-update off"));
+    let cfg = std::fs::read_to_string(home.0.join("config.toml")).unwrap();
+    assert!(cfg.contains("auto_update = false"), "{cfg}");
+
+    let bad = home
+        .cmd()
+        .args(["self-update", "--auto", "maybe"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
 }
 
 #[test]
@@ -329,7 +406,9 @@ impl Sandbox {
         let mut cmd = Command::new(&self.bin);
         cmd.args(args)
             .env("MACA_HOME", &self.home)
-            .env_remove("MACA_PREFIX");
+            .env_remove("MACA_PREFIX")
+            .env_remove("MACA_AUTO_UPDATE")
+            .env_remove("MACA_AUTO_UPDATE_HOURS");
         for (key, value) in extra {
             cmd.env(key, value);
         }
