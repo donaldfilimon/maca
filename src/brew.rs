@@ -739,6 +739,12 @@ impl BrewBackend {
     /// True when `install` can handle `name`: the formula exists and has
     /// either a bottle for this host or a source URL to build from.
     pub async fn can_install(&self, name: &str) -> bool {
+        // `maca install --cask <token>` is a cask spec. It is not a formula
+        // name, so a formula lookup would miss and `--backend auto` would
+        // hand it to winget.
+        if cask_token(name).is_some() {
+            return true;
+        }
         match self.fetch_formula(name).await {
             Ok(f) => {
                 self.has_bottle_for_host(&f)
@@ -1509,6 +1515,12 @@ mod tests {
         );
         assert_eq!(cask_token("jq"), None);
         assert_eq!(cask_token("cask:../etc"), None);
+    }
+
+    #[tokio::test]
+    async fn a_cask_spec_can_install_without_a_formula_lookup() {
+        let backend = BrewBackend::new();
+        assert!(backend.can_install("cask:font-google-sans-code").await);
     }
 
     #[test]
