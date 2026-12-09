@@ -2265,6 +2265,7 @@ fn add_built_package(sb: &Sandbox, name: &str, install_sh: &str, extra: &[&str])
     sb.ok(&args);
 }
 
+#[cfg(target_os = "macos")]
 const INSTALL_TOOL: &str =
     "mkdir -p \"$1/bin\"\ncp tool.sh \"$1/bin/tool\"\nchmod 755 \"$1/bin/tool\"\n";
 
