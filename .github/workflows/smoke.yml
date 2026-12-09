@@ -1,0 +1,72 @@
+name: Smoke
+
+# Nightly live-network check of the three install backends that need no
+# credentials: a Homebrew bottle (jq), a GitHub Releases package
+# (BurntSushi/ripgrep) and an Aqua package (aqua:junegunn/fzf). It exists to
+# notice upstream catalog drift, so it must never gate a merge: it is not
+# triggered by push or pull_request, and continue-on-error is set.
+#
+# STATUS: statically checked only. No runner has executed this workflow
+# (Actions billing is locked).
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-install:
+    name: Live installs (ubuntu)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    env:
+      # Isolate everything: MACA_HOME holds the ledger, pins and cache,
+      # MACA_PREFIX holds the cellar and bin links (see AGENTS.md).
+      MACA_HOME: ${{ github.workspace }}/.smoke/home
+      MACA_PREFIX: ${{ github.workspace }}/.smoke/prefix
+      MACA_GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install patchelf (Linux bottles need it for ELF relocation)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patchelf
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        id: build
+        run: cargo build --release --locked
+
+      - name: Homebrew bottle (jq)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          ./target/release/maca install jq --backend brew
+          "$MACA_PREFIX/bin/jq" --version
+
+      - name: GitHub release package (BurntSushi/ripgrep)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          ./target/release/maca install BurntSushi/ripgrep --backend github
+          "$MACA_PREFIX/bin/rg" --version
+
+      - name: Aqua package (junegunn/fzf)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          ./target/release/maca install aqua:junegunn/fzf --backend aqua
+          "$MACA_PREFIX/bin/fzf" --version
+
+      - name: Ledger and doctor
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          ./target/release/maca list
+          ./target/release/maca doctor

@@ -4,9 +4,21 @@
 # maca-<target>.tar.gz.sha256
 #
 #   scripts/package-release.sh [target-triple]   default: this host
+#
+# Windows (Git Bash/MSYS) delegates to scripts/package-release.ps1, which
+# writes maca-<triple>.zip (just maca.exe at the root) plus its .sha256.
 set -eu
 
 cd "$(dirname "$0")/.."
+
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        if [ -n "${1:-}" ]; then
+            exec powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Target "$1"
+        fi
+        exec powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1
+        ;;
+esac
 
 if ! command -v cargo >/dev/null 2>&1; then
     export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"

@@ -83,3 +83,73 @@ jobs:
 
       - name: Tests
         run: cargo test
+
+  windows-live:
+    # NOT YET RUN: no Windows host or Actions runner has executed this job
+    # (Actions billing is locked). It is the first real test of the winget
+    # installer execution and the .zip self-update path, both implemented but
+    # never run on Windows. continue-on-error keeps an unrun job from gating
+    # merges; remove it once the job has gone green on a real runner.
+    #
+    # The self-update half needs a published *prerelease* of this repo that
+    # carries maca-x86_64-pc-windows-msvc.zip + .zip.sha256 (produced by
+    # release.yml); until one exists it fails with "no release".
+    name: Live winget install and zip self-update (windows)
+    runs-on: windows-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    env:
+      MACA_GITHUB_TOKEN: ${{ github.token }}
+      MACA_UPDATE_REPO: ${{ github.repository }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Isolated state (MACA_HOME and prefix in the runner temp dir)
+        shell: pwsh
+        run: |
+          "MACA_HOME=$env:RUNNER_TEMP\maca-home" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "MACA_PREFIX=$env:RUNNER_TEMP\maca-prefix" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Install a winget package (7-Zip, NSIS installer run with /S)
+        shell: pwsh
+        run: |
+          .\target\release\maca.exe install 7zip.7zip --backend winget
+          if ($LASTEXITCODE -ne 0) { throw "maca install exited $LASTEXITCODE" }
+          $list = .\target\release\maca.exe list --json | Out-String
+          if ($list -notmatch '(?i)7zip') { throw "7zip is not in the ledger: $list" }
+          if (-not (Test-Path 'C:\Program Files\7-Zip\7z.exe')) {
+            throw "installer did not leave C:\Program Files\7-Zip\7z.exe"
+          }
+
+      - name: Self-update a COPY of the binary from the published prerelease
+        shell: pwsh
+        run: |
+          # Never run self-update on the binary under test: copy it first.
+          $dir = Join-Path $env:RUNNER_TEMP 'selfupdate-copy'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $copy = Join-Path $dir 'maca.exe'
+          Copy-Item .\target\release\maca.exe $copy
+          $before = (Get-FileHash -Algorithm SHA256 $copy).Hash
+          & $copy self-update --check --prerelease
+          if ($LASTEXITCODE -ne 0) { throw "self-update --check exited $LASTEXITCODE" }
+          # --force: this build is not older than the prerelease necessarily.
+          & $copy self-update --prerelease --force
+          if ($LASTEXITCODE -ne 0) { throw "self-update exited $LASTEXITCODE" }
+          $after = (Get-FileHash -Algorithm SHA256 $copy).Hash
+          if ($before -eq $after) { throw "the copy was not replaced" }
+          & $copy --version
+          if ($LASTEXITCODE -ne 0) { throw "updated copy does not run" }
+          # The binary under test must be untouched.
+          if ((Get-FileHash -Algorithm SHA256 .\target\release\maca.exe).Hash -ne $before) {
+            throw "the binary under test changed"
+          }

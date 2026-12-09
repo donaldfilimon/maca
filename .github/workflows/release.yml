@@ -1,10 +1,17 @@
 name: Release
 
 # Pushing a tag like v0.2.0 builds maca on each runner and attaches
-# maca-<target>.tar.gz plus its .sha256 to the GitHub release for that tag.
-# The tag must equal v<Cargo.toml version>. A tag with a hyphen, such as
-# v0.1.0-alpha.1, is published as a GitHub prerelease.
-# These are the assets `maca self-update` looks for.
+#   maca-<target>.tar.gz + .sha256   (Linux, macOS)
+#   maca-<target>.zip    + .sha256   (Windows; maca.exe alone at the archive root)
+# to the GitHub release for that tag, then a final job attaches an aggregate
+# SHA256SUMS. The tag must equal v<Cargo.toml version>. A tag with a hyphen,
+# such as v0.1.0-alpha.1, is published as a GitHub prerelease.
+# These are the assets `maca self-update` looks for (src/selfupdate.rs
+# pick_asset: maca-<triple>.tar.gz, or maca-<triple>.zip on Windows, plus the
+# same name with .sha256). SHA256SUMS is extra and ignored by self-update.
+#
+# STATUS: statically checked only. No runner has executed this workflow
+# (Actions billing is locked), so none of the five targets is verified.
 on:
   push:
     tags: [ 'v*' ]
@@ -14,14 +21,31 @@ permissions:
 
 jobs:
   package:
-    name: Package ${{ matrix.os }}
+    name: Package ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        # One host build per runner; scripts/package-release.sh refuses to
-        # label a binary with a triple other than the host's.
-        os: [ubuntu-latest, macos-latest]
+        # One host build per runner; the packaging scripts refuse to label a
+        # binary with a triple other than the host's, so a wrong runner label
+        # fails the job instead of shipping a mislabelled archive.
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          # Hosted arm64 Linux runner; free for public repositories only.
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          # macos-latest is Apple Silicon (arm64).
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          # macos-13 was retired in December 2025. macos-15-intel is GitHub's
+          # Intel (x86_64) label; it is the last Intel image and goes away
+          # when macOS 15 runners retire (fall 2027). Label confirmed by web
+          # search on 2026-12-09, not by running it.
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
 
     steps:
       - name: Checkout repository
@@ -45,10 +69,26 @@ jobs:
           fi
 
       - name: Run verification gate
+        if: runner.os != 'Windows'
         run: ./check.sh
 
+      # check.sh is bash/Unix only, so Windows runs lint and tests directly.
+      - name: Clippy (windows)
+        if: runner.os == 'Windows'
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Tests (windows)
+        if: runner.os == 'Windows'
+        run: cargo test
+
       - name: Package release archive
-        run: ./scripts/package-release.sh
+        if: runner.os != 'Windows'
+        run: ./scripts/package-release.sh ${{ matrix.target }}
+
+      - name: Package release archive (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package-release.ps1 -Target ${{ matrix.target }}
 
       - name: Upload to the GitHub release
         shell: bash
@@ -60,4 +100,44 @@ jobs:
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
             || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes $flags \
             || gh release view "$GITHUB_REF_NAME" >/dev/null
-          gh release upload "$GITHUB_REF_NAME" target/dist/maca-*.tar.gz target/dist/maca-*.tar.gz.sha256 --clobber
+          # maca-<target>.tar.gz(.sha256) or maca-<target>.zip(.sha256)
+          gh release upload "$GITHUB_REF_NAME" target/dist/maca-${{ matrix.target }}.* --clobber
+
+  checksums:
+    # Runs only when every package job succeeded: an aggregate SHA256SUMS
+    # over an incomplete release would be misleading.
+    name: Aggregate SHA256SUMS
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir assets
+          gh release download "$GITHUB_REF_NAME" --pattern 'maca-*' --dir assets
+
+      - name: Write SHA256SUMS
+        shell: bash
+        run: |
+          cd assets
+          # Archives only: the per-archive .sha256 files are not hashed again.
+          archives=$(ls maca-*.tar.gz maca-*.zip 2>/dev/null | LC_ALL=C sort)
+          count=$(printf '%s\n' "$archives" | grep -c . || true)
+          if [ "$count" -ne 5 ]; then
+            echo "expected 5 archives, found $count:" >&2
+            printf '%s\n' "$archives" >&2
+            exit 1
+          fi
+          # shellcheck disable=SC2086
+          sha256sum $archives > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload SHA256SUMS to the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" assets/SHA256SUMS --clobber
