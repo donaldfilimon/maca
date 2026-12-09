@@ -537,23 +537,33 @@ yet.
   in `docs/plans/2026-12-09-live-testing.md`.
 - **The tap reader understands a subset of the formula DSL.** It reads the
   declarative lines and the `bottle do` block, and refuses what it cannot
-  express: interpolated urls, conditional `depends_on`, and dependencies on
-  other taps. A bottle `root_url` of `https://ghcr.io/v2/<org>/<repo>` is an
-  OCI blob. Install fetches that formula's image index (tag `version`, or
-  `version-rebuild` when the bottle was rebuilt) and uses
-  `sh.brew.bottle.digest`; a tag the index does not list is omitted, so that
-  host has no bottle. Any other `ghcr.io` root still yields no bottle URL.
+  express: interpolated urls, `depends_on` inside `stable` or an unknown
+  `on_*` block, and dependencies on other taps. `depends_on` and
+  `uses_from_macos` inside `on_macos`, `on_linux`, `on_arm` and `on_intel`
+  are kept only when that condition matches the host. A bottle `root_url` of
+  `https://ghcr.io/v2/<org>/<repo>` is an OCI blob. Install fetches that
+  formula's image index (tag `version`, or `version-rebuild` when the bottle
+  was rebuilt) and uses `sh.brew.bottle.digest`; a tag the index does not
+  list is omitted, so that host has no bottle. Any other `ghcr.io` root still
+  yields no bottle URL.
   Search does not call the registry. A source build is refused for formulae
-  with resources, patches, `stable` blocks, `on_*` blocks, or no `sha256`. A
-  tap formula can ship an older version only if it says so: `--version` must
-  equal what the tap publishes. Tap search lists formulae through the GitHub
-  contents API, which is rate limited, and only for taps at their default
-  location.
+  with resources, patches, `stable` blocks, a matching `on_*` block that
+  contains more than dependencies, an unknown `on_*` block that does the
+  same, or no `sha256`. A tap formula can ship an older version only if it
+  says so: `--version` must equal what the tap publishes. Tap search lists
+  formulae through the GitHub contents API, which is rate limited, and only
+  for taps at their default location.
 - **Source builds are best-effort.** Autotools, CMake, Meson, Make, Cargo, and
   Python projects are detected; projects with bespoke build systems fail with a
   clear message and a log path.
-- **Homebrew dependency resolution** follows the formula `dependencies` list;
-  `uses_from_macos` entries are treated as system-provided.
+- **Homebrew dependency resolution** uses the formula `variations` entry for
+  this host when it has one (`arm64_<codename>`, `<codename>`, `x86_64_linux`,
+  or `arm64_linux`; exact key only). A `dependencies` field on that entry
+  replaces the top-level list, and an `executables` field is the command list
+  linked into `bin/`. With no dependency variation, `uses_from_macos` is
+  system-provided on macOS when the bound is satisfied (`since:` is that
+  release or newer; an empty bound always is) and is a normal dependency on
+  Linux.
 - **Snapshots cover the packages installed in their prefix** (or only the
   `--only` ones), and restoring one changes nothing outside that scope. On
   APFS they are copy-on-write clones (`cp -c`), so they take no extra space

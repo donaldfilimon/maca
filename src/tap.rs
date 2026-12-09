@@ -4,10 +4,12 @@
 //! maca never runs Ruby or `brew`, so it reads a formula with a restricted,
 //! line-based parser ([`parse_formula`]) that understands the declarative
 //! subset of the DSL (`desc`, `homepage`, `url`, `sha256`, `version`,
-//! `revision`, `depends_on`, `uses_from_macos` and the `bottle do` block). The
-//! result is turned into the same shape as Homebrew's formula JSON API, so the
-//! whole bottle pipeline (SHA-256 check, extraction, relocation, links,
-//! rollback) is shared with [`crate::brew`].
+//! `revision`, `depends_on`, `uses_from_macos` and the `bottle do` block).
+//! `depends_on` and `uses_from_macos` inside `on_macos`, `on_linux`, `on_arm`
+//! and `on_intel` are kept only when every enclosing condition matches the
+//! host. The result is turned into the same shape as Homebrew's formula JSON
+//! API, so the whole bottle pipeline (SHA-256 check, extraction, relocation,
+//! links, rollback) is shared with [`crate::brew`].
 //!
 //! Anything the parser cannot express is refused with
 //! `Error::Unsupported` naming the construct; it is never guessed.
@@ -397,11 +399,109 @@ fn parse_bottle_line(line: &str, out: &mut RubyFormula) {
     }
 }
 
-/// Parse the declarative subset of a Homebrew formula. Never fails: what it
-/// cannot express is recorded in `blockers` / `source_blockers`.
+/// The machine a formula's `on_*` blocks are read for.
+#[derive(Clone, Copy)]
+pub struct FormulaHost<'a> {
+    pub os: &'a str,
+    pub arch: &'a str,
+    pub codename: Option<&'a str>,
+}
+
+/// One entered Ruby block.
+struct Block {
+    label: String,
+    /// Enclosing conditions match the host, so lines here apply.
+    active: bool,
+    /// `on_macos`, `on_linux`, `on_arm`, or `on_intel`.
+    known_on: bool,
+    /// A statement other than a dependency or a nested block.
+    unhandled: bool,
+}
+
+fn known_on(label: &str) -> bool {
+    matches!(label, "on_macos" | "on_linux" | "on_arm" | "on_intel")
+}
+
+fn unknown_condition(label: &str) -> bool {
+    label == "stable" || (label.starts_with("on_") && !known_on(label))
+}
+
+fn on_matches(label: &str, host: &FormulaHost<'_>) -> bool {
+    match label {
+        "on_macos" => host.os == "macos",
+        "on_linux" => host.os == "linux",
+        "on_arm" => host.arch == "arm64",
+        "on_intel" => host.arch == "x86_64",
+        _ => false,
+    }
+}
+
+fn push_block(stack: &mut Vec<Block>, label: String, host: &FormulaHost<'_>) {
+    let parent_active = stack.last().is_none_or(|b| b.active);
+    let known = known_on(&label);
+    let active = parent_active
+        && if known {
+            on_matches(&label, host)
+        } else {
+            !unknown_condition(&label)
+        };
+    stack.push(Block {
+        label,
+        active,
+        known_on: known,
+        unhandled: false,
+    });
+}
+
+/// `depends_on` / `uses_from_macos` inside the block stack.
+fn note_inner_line(line: &str, opens_block: bool, stack: &mut [Block], out: &mut RubyFormula) {
+    let first = line.split_whitespace().next().unwrap_or("");
+    let dependency = first == "depends_on" || first == "uses_from_macos";
+    if let Some(index) = stack.iter().position(|b| unknown_condition(&b.label)) {
+        if dependency {
+            out.blockers.push(format!(
+                "a `{first}` inside `{} do` (conditional dependencies)",
+                stack[index].label
+            ));
+        } else if !opens_block {
+            stack[index].unhandled = true;
+        }
+        return;
+    }
+    if stack.iter().any(|b| b.known_on && !b.active) {
+        return;
+    }
+    if dependency {
+        parse_top_level(line, out);
+        return;
+    }
+    if opens_block {
+        return;
+    }
+    if let Some(frame) = stack.iter_mut().rev().find(|b| b.known_on && b.active) {
+        frame.unhandled = true;
+    }
+}
+
+/// Parse the declarative subset of a Homebrew formula for this host.
+/// Never fails: what it cannot express is recorded in `blockers` /
+/// `source_blockers`.
 pub fn parse_formula(text: &str) -> RubyFormula {
+    let host = crate::brew::host_platform();
+    parse_formula_for(
+        text,
+        FormulaHost {
+            os: host.os,
+            arch: host.arch,
+            codename: host.codename.as_deref(),
+        },
+    )
+}
+
+/// [`parse_formula`] for an explicit host, so tests do not follow this machine.
+pub fn parse_formula_for(text: &str, host: FormulaHost<'_>) -> RubyFormula {
     let mut out = RubyFormula::default();
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack: Vec<Block> = Vec::new();
     let mut heredoc: Option<String> = None;
     for raw in text.lines() {
         let line = raw.trim();
@@ -418,38 +518,40 @@ pub fn parse_formula(text: &str) -> RubyFormula {
             heredoc = Some(id);
         }
         if line == "end" || line.starts_with("end ") || line.starts_with("end.") || line == "end)" {
-            stack.pop();
+            if let Some(frame) = stack.pop() {
+                // `stable` is recorded when the block opens. A matching
+                // `on_*` or an unknown `on_*` is recorded here, and only
+                // when the block held something other than dependencies.
+                let source_block = frame.unhandled
+                    && ((frame.known_on && frame.active)
+                        || (unknown_condition(&frame.label) && frame.label != "stable"));
+                if source_block {
+                    out.source_blockers
+                        .push(format!("an `{} do` block", frame.label));
+                }
+            }
             continue;
         }
-        let top_level = stack.len() == 1 && stack[0] == "class";
-        let in_bottle = stack.len() == 2 && stack[0] == "class" && stack[1] == "bottle";
+        let top_level = stack.len() == 1 && stack[0].label == "class";
+        let in_bottle = stack.len() == 2 && stack[0].label == "class" && stack[1].label == "bottle";
+        let opener = block_opener(line);
         if top_level {
             parse_top_level(line, &mut out);
         } else if in_bottle {
             parse_bottle_line(line, &mut out);
-        } else if stack.len() >= 2 && stack[0] == "class" {
-            // Inside a nested block.
-            let label = stack[1].as_str();
-            let conditional = label.starts_with("on_") || label == "stable";
-            if conditional && line.split_whitespace().next() == Some("depends_on") {
-                out.blockers.push(format!(
-                    "a `depends_on` inside `{label} do` (conditional dependencies)"
-                ));
-            }
+        } else if stack.len() >= 2 && stack[0].label == "class" {
+            note_inner_line(line, opener.is_some(), &mut stack, &mut out);
         }
-        if let Some(label) = block_opener(line) {
+        if let Some(label) = opener {
             if top_level {
                 match label.as_str() {
                     "resource" => out.source_blockers.push("a `resource` block".into()),
                     "patch" => out.source_blockers.push("a `patch` block".into()),
                     "stable" => out.source_blockers.push("a `stable do` block".into()),
-                    l if l.starts_with("on_") => {
-                        out.source_blockers.push(format!("an `{l} do` block"));
-                    }
                     _ => {}
                 }
             }
-            stack.push(label);
+            push_block(&mut stack, label, &host);
         }
     }
     out
@@ -1066,9 +1168,9 @@ end
         assert!(err.contains("not a plain string"), "{err}");
 
         let conditional = parse_formula(
-            "class A < Formula\n  url \"https://x.test/a-1.0.tar.gz\"\n  on_linux do\n    depends_on \"zlib\"\n  end\nend\n",
+            "class A < Formula\n  url \"https://x.test/a-1.0.tar.gz\"\n  on_sonoma do\n    depends_on \"zlib\"\n  end\nend\n",
         );
-        assert!(conditional.blockers.iter().any(|b| b.contains("on_linux")));
+        assert!(conditional.blockers.iter().any(|b| b.contains("on_sonoma")));
 
         let other_tap = parse_formula(
             "class A < Formula\n  url \"https://x.test/a-1.0.tar.gz\"\n  depends_on \"user/tap/dep\"\nend\n",
@@ -1086,6 +1188,68 @@ end
                 .contains("resource")
         );
         assert!(with_resource.url.as_deref() == Some("https://x.test/a-1.0.tar.gz"));
+    }
+
+    fn host<'a>(os: &'a str, arch: &'a str) -> FormulaHost<'a> {
+        FormulaHost {
+            os,
+            arch,
+            codename: None,
+        }
+    }
+
+    fn formula_on(text: &str, os: &str, arch: &str) -> RubyFormula {
+        parse_formula_for(text, host(os, arch))
+    }
+
+    #[test]
+    fn on_linux_dependencies_apply_only_on_linux() {
+        let text = "class A < Formula\n  url \"https://x.test/a-1.0.tar.gz\"\n  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  on_linux do\n    depends_on \"zlib\"\n    depends_on \"cmake\" => :build\n    uses_from_macos \"curl\"\n  end\nend\n";
+        let linux = formula_on(text, "linux", "arm64");
+        assert!(linux.blockers.is_empty(), "{linux:?}");
+        assert!(linux.source_blockers.is_empty(), "{linux:?}");
+        assert_eq!(linux.deps, vec!["zlib".to_string()]);
+        assert_eq!(linux.uses_from_macos, vec!["curl".to_string()]);
+        let macos = formula_on(text, "macos", "arm64");
+        assert!(macos.deps.is_empty(), "{macos:?}");
+        assert!(macos.uses_from_macos.is_empty(), "{macos:?}");
+        assert!(macos.blockers.is_empty() && macos.source_blockers.is_empty());
+    }
+
+    #[test]
+    fn nested_on_macos_and_on_arm_both_have_to_match() {
+        let text = "class A < Formula\n  url \"https://x.test/a-1.0.tar.gz\"\n  on_macos do\n    on_arm do\n      depends_on \"foo\"\n    end\n    on_intel do\n      depends_on \"bar\"\n    end\n  end\nend\n";
+        assert_eq!(
+            formula_on(text, "macos", "arm64").deps,
+            vec!["foo".to_string()]
+        );
+        assert_eq!(
+            formula_on(text, "macos", "x86_64").deps,
+            vec!["bar".to_string()]
+        );
+        assert!(formula_on(text, "linux", "arm64").deps.is_empty());
+    }
+
+    #[test]
+    fn a_matching_on_block_source_blocks_only_when_it_does_more_than_depend() {
+        let deps_only = "class A < Formula\n  url \"https://x.test/a-1.0.tar.gz\"\n  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  on_linux do\n    depends_on \"zlib\"\n  end\nend\n";
+        let linux = formula_on(deps_only, "linux", "x86_64");
+        assert!(linux.source_build_refusal().is_none(), "{linux:?}");
+        let with_url = "class A < Formula\n  url \"https://x.test/a-1.0.tar.gz\"\n  sha256 \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n  on_linux do\n    url \"https://x.test/linux-1.0.tar.gz\"\n    depends_on \"zlib\"\n  end\nend\n";
+        let refused = formula_on(with_url, "linux", "arm64");
+        assert_eq!(refused.deps, vec!["zlib".to_string()]);
+        assert!(
+            refused.source_build_refusal().unwrap().contains("on_linux"),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.url.as_deref(),
+            Some("https://x.test/a-1.0.tar.gz"),
+            "a url inside on_linux does not replace the top-level url"
+        );
+        let elsewhere = formula_on(with_url, "macos", "arm64");
+        assert!(elsewhere.source_build_refusal().is_none(), "{elsewhere:?}");
+        assert!(elsewhere.deps.is_empty());
     }
 
     #[test]

@@ -57,14 +57,37 @@ struct Formula {
     executables: Vec<String>,
     #[serde(default)]
     bottle: Option<Bottle>,
-    /// Runtime dependencies from the formula metadata.
+    /// Runtime dependencies from the formula metadata (current macOS).
     #[serde(default)]
     dependencies: Vec<String>,
-    /// Dependencies satisfied by the OS rather than by Homebrew.
+    /// Dependencies the host OS provides, parallel to `uses_from_macos_bounds`.
     #[serde(default)]
     uses_from_macos: Vec<serde_json::Value>,
+    /// One bound per `uses_from_macos` entry. `{"since": "sequoia"}` means the
+    /// OS copy is new enough on that release and newer; `{}` means every macOS.
+    #[serde(default)]
+    uses_from_macos_bounds: Vec<serde_json::Value>,
+    /// Per-bottle-tag fields that differ from the top-level (current macOS) set.
+    #[serde(default)]
+    variations: HashMap<String, FormulaVariation>,
     #[serde(default)]
     disabled: Option<bool>,
+}
+
+/// Fields a formula `variations` entry may replace. Absent fields keep the
+/// top-level value; a present list, including an empty one, replaces it.
+#[derive(Debug, Deserialize, Default)]
+struct FormulaVariation {
+    #[serde(default)]
+    dependencies: Option<Vec<String>>,
+    #[serde(default)]
+    executables: Option<Vec<String>>,
+}
+
+/// Dependencies to install and commands to link for one host.
+struct ResolvedFormula {
+    dependencies: Vec<String>,
+    executables: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -417,21 +440,132 @@ async fn fetch_cask_json(token: &str) -> Result<serde_json::Value> {
     serde_json::from_slice(&data).map_err(|e| Error::Network(format!("decoding cask {token}: {e}")))
 }
 
-/// Runtime dependencies maca manages for `formula` (those the OS does not
-/// provide).
+/// Runtime dependencies maca manages for `formula` on this host.
 fn runtime_deps(formula: &Formula) -> Vec<String> {
-    formula
-        .dependencies
+    resolve_for_host(formula).dependencies
+}
+
+fn resolve_for_host(formula: &Formula) -> ResolvedFormula {
+    let host = host_platform();
+    resolve_formula(formula, host.os, host.arch, host.codename.as_deref())
+}
+
+/// The bottle-tag key whose `variations` entry applies to this host.
+///
+/// Exact match only. Formula top-level fields are already the current macOS
+/// set, so an older key such as `monterey` must not replace them on Tahoe.
+/// Cask variation lookup walks older Intel keys because the cask top-level
+/// artifact is the current arm64 build; formulas do not.
+fn formula_variation_key(
+    os: &str,
+    arch: &str,
+    codename: Option<&str>,
+    variations: &HashMap<String, FormulaVariation>,
+) -> Option<String> {
+    let key = match (os, arch) {
+        ("macos", "arm64") => format!("arm64_{}", codename?),
+        ("macos", "x86_64") => codename?.to_string(),
+        ("linux", "x86_64") => "x86_64_linux".to_string(),
+        ("linux", "arm64") => "arm64_linux".to_string(),
+        _ => return None,
+    };
+    variations.contains_key(&key).then_some(key)
+}
+
+fn declared_dep_name(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .or_else(|| value.get("formula").and_then(|v| v.as_str()))
+        .or_else(|| value.get("name").and_then(|v| v.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// True when `host` is `since` or a newer macOS release.
+fn codename_at_least(host: &str, since: &str) -> bool {
+    let host_i = MACOS_CODENAMES_NEWEST_FIRST.iter().position(|c| *c == host);
+    let since_i = MACOS_CODENAMES_NEWEST_FIRST
         .iter()
-        .filter(|dep| {
-            !formula.uses_from_macos.iter().any(|u| {
-                u.as_str()
-                    .map(|s| s.eq_ignore_ascii_case(dep))
-                    .unwrap_or(false)
-            })
-        })
-        .cloned()
-        .collect()
+        .position(|c| *c == since);
+    match (host_i, since_i) {
+        (Some(host_i), Some(since_i)) => host_i <= since_i,
+        _ => false,
+    }
+}
+
+/// macOS provides this `uses_from_macos` entry on `codename`.
+fn macos_provides(bound: Option<&serde_json::Value>, codename: Option<&str>) -> bool {
+    let Some(bound) = bound.filter(|b| !b.is_null()) else {
+        return true;
+    };
+    let Some(since) = bound
+        .get("since")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    codename.is_some_and(|host| codename_at_least(host, since))
+}
+
+/// Dependencies and commands for `(os, arch, codename)`.
+///
+/// A variation's `dependencies` list is the full set for that host: names in
+/// `uses_from_macos` are not added or removed on top of it. Without that
+/// list, those names are not in the top-level `dependencies` either. macOS
+/// adds one only when its bound is not satisfied (the system copy is too
+/// old), and Linux adds all of them.
+fn resolve_formula(
+    formula: &Formula,
+    os: &str,
+    arch: &str,
+    codename: Option<&str>,
+) -> ResolvedFormula {
+    let key = formula_variation_key(os, arch, codename, &formula.variations);
+    let variation = key.as_ref().and_then(|k| formula.variations.get(k));
+    let replaced = variation.and_then(|v| v.dependencies.clone());
+    let mut dependencies = replaced
+        .clone()
+        .unwrap_or_else(|| formula.dependencies.clone());
+    if replaced.is_none() {
+        for (i, entry) in formula.uses_from_macos.iter().enumerate() {
+            let Some(name) = declared_dep_name(entry) else {
+                continue;
+            };
+            let needed = if os == "macos" {
+                !macos_provides(formula.uses_from_macos_bounds.get(i), codename)
+            } else {
+                os == "linux"
+            };
+            if needed
+                && !dependencies
+                    .iter()
+                    .any(|dep| dep.eq_ignore_ascii_case(&name))
+            {
+                dependencies.push(name);
+            }
+        }
+        if os == "macos" {
+            // A name that is both a dependency and satisfied by the OS is not installed.
+            dependencies.retain(|dep| {
+                !formula
+                    .uses_from_macos
+                    .iter()
+                    .enumerate()
+                    .any(|(i, entry)| {
+                        declared_dep_name(entry).is_some_and(|name| name.eq_ignore_ascii_case(dep))
+                            && macos_provides(formula.uses_from_macos_bounds.get(i), codename)
+                    })
+            });
+        }
+    }
+    let executables = variation
+        .and_then(|v| v.executables.clone())
+        .unwrap_or_else(|| formula.executables.clone());
+    ResolvedFormula {
+        dependencies,
+        executables,
+    }
 }
 
 /// Everything after a keg exists on disk: the `opt/` link, Mach-O, ELF and
@@ -797,13 +931,14 @@ impl BrewBackend {
             sha256: Some(file.sha256.clone()),
             note: Some(format!("bottle key `{key}`")),
         };
-        Ok((plan, f.executables.clone(), file.sha256.clone()))
+        let resolved = resolve_formula(&f, host.os, host.arch, host.codename.as_deref());
+        Ok((plan, resolved.executables, file.sha256.clone()))
     }
 
     /// Runtime dependencies declared by a formula (for reverse lookups).
     pub async fn dependencies(&self, name: &str) -> Result<Vec<String>> {
         let formula = self.fetch_formula(name).await?;
-        Ok(formula.dependencies)
+        Ok(runtime_deps(&formula))
     }
 
     pub async fn install(&self, name: &str, opts: &InstallOptions) -> Result<InstallOutcome> {
@@ -1054,13 +1189,14 @@ impl BrewBackend {
         let version = &formula.versions.stable;
         let built = source::build(system, &source_dir, dest, opts.jobs.max(1))?;
         tracing::info!("{} built via {}", formula.name, built.build_system);
+        let resolved = resolve_for_host(formula);
         finish_keg(
             self.backend_tag(&formula.name),
             &formula.name,
             version,
             dest,
-            &formula.executables,
-            runtime_deps(formula),
+            &resolved.executables,
+            resolved.dependencies,
             opts,
         )
     }
@@ -1098,15 +1234,8 @@ impl BrewBackend {
         // Install dependencies first so opt/ symlinks and dylibs exist.
         let formula = self.fetch_formula(&normalized).await?;
         let ledger = state::Ledger::load()?;
-        for dep in &formula.dependencies {
-            if formula.uses_from_macos.iter().any(|u| {
-                u.as_str()
-                    .map(|s| s.eq_ignore_ascii_case(dep))
-                    .unwrap_or(false)
-            }) {
-                // Provided by the OS; not a maca-managed dependency.
-                continue;
-            }
+        let resolved = resolve_for_host(&formula);
+        for dep in &resolved.dependencies {
             // Installed for this prefix already. One installed for another
             // prefix does not count: the ledger is per-prefix, so the
             // dependency is installed here too (a shared keg is reused).
@@ -1642,5 +1771,143 @@ mod tests {
             ghcr_scope_from_url("https://example.test/bottles/foo-1.0.tar.gz"),
             None
         );
+    }
+
+    fn formula_json(body: serde_json::Value) -> Formula {
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn git_formula() -> Formula {
+        formula_json(serde_json::json!({
+            "name": "git",
+            "versions": {"stable": "2.47.0"},
+            "dependencies": ["pcre2", "gettext"],
+            "uses_from_macos": ["curl", "expat"],
+            "uses_from_macos_bounds": [{}, {}],
+            "executables": ["git", "git-shell"],
+            "variations": {
+                "x86_64_linux": {"dependencies": ["pcre2", "openssl@4", "zlib-ng-compat"]},
+                "arm64_linux": {"dependencies": ["pcre2", "openssl@4", "zlib-ng-compat"]}
+            }
+        }))
+    }
+
+    #[test]
+    fn git_dependencies_follow_the_host() {
+        let git = git_formula();
+        let macos = resolve_formula(&git, "macos", "arm64", Some("tahoe"));
+        assert_eq!(macos.dependencies, ["pcre2", "gettext"]);
+        assert_eq!(macos.executables, ["git", "git-shell"]);
+        let intel = resolve_formula(&git, "macos", "x86_64", Some("tahoe"));
+        assert_eq!(intel.dependencies, ["pcre2", "gettext"]);
+        for arch in ["arm64", "x86_64"] {
+            let linux = resolve_formula(&git, "linux", arch, None);
+            assert_eq!(linux.dependencies, ["pcre2", "openssl@4", "zlib-ng-compat"]);
+        }
+    }
+
+    #[test]
+    fn uses_from_macos_bounds_and_linux_without_a_variation() {
+        let python = formula_json(serde_json::json!({
+            "name": "python@3.13",
+            "versions": {"stable": "3.13.0"},
+            "dependencies": ["mpdecimal", "openssl@3", "sqlite", "xz"],
+            "uses_from_macos": ["bzip2", {"formula": "expat"}],
+            "uses_from_macos_bounds": [{}, {"since": "sequoia"}],
+            "executables": ["python3.13"]
+        }));
+        let tahoe = resolve_formula(&python, "macos", "arm64", Some("tahoe"));
+        assert_eq!(
+            tahoe.dependencies,
+            ["mpdecimal", "openssl@3", "sqlite", "xz"]
+        );
+        let sequoia = resolve_formula(&python, "macos", "arm64", Some("sequoia"));
+        assert_eq!(sequoia.dependencies, tahoe.dependencies);
+        let sonoma = resolve_formula(&python, "macos", "x86_64", Some("sonoma"));
+        assert_eq!(
+            sonoma.dependencies,
+            ["mpdecimal", "openssl@3", "sqlite", "xz", "expat"]
+        );
+        let linux = resolve_formula(&python, "linux", "arm64", None);
+        assert_eq!(
+            linux.dependencies,
+            ["mpdecimal", "openssl@3", "sqlite", "xz", "bzip2", "expat"]
+        );
+    }
+
+    #[test]
+    fn a_linux_variation_is_not_merged_with_uses_from_macos() {
+        let python = formula_json(serde_json::json!({
+            "name": "python@3.13",
+            "versions": {"stable": "3.13.0"},
+            "dependencies": ["mpdecimal", "openssl@3", "sqlite", "xz"],
+            "uses_from_macos": ["bzip2", "expat"],
+            "uses_from_macos_bounds": [{}, {"since": "sequoia"}],
+            "variations": {
+                "arm64_linux": {
+                    "dependencies": ["mpdecimal", "openssl@3", "sqlite", "xz", "zlib-ng-compat"]
+                }
+            }
+        }));
+        let linux = resolve_formula(&python, "linux", "arm64", None);
+        assert_eq!(
+            linux.dependencies,
+            ["mpdecimal", "openssl@3", "sqlite", "xz", "zlib-ng-compat"]
+        );
+    }
+
+    #[test]
+    fn curl_variation_keys_are_exact() {
+        let curl = formula_json(serde_json::json!({
+            "name": "curl",
+            "versions": {"stable": "8.0.0"},
+            "dependencies": ["brotli", "openssl@4"],
+            "uses_from_macos": ["krb5"],
+            "uses_from_macos_bounds": [{}],
+            "executables": ["curl"],
+            "variations": {
+                "monterey": {"dependencies": ["brotli", "openssl@3"]},
+                "arm64_monterey": {"dependencies": ["brotli", "openssl@3", "armdep"]}
+            }
+        }));
+        assert_eq!(
+            resolve_formula(&curl, "macos", "arm64", Some("tahoe")).dependencies,
+            ["brotli", "openssl@4"]
+        );
+        assert_eq!(
+            resolve_formula(&curl, "macos", "x86_64", Some("tahoe")).dependencies,
+            ["brotli", "openssl@4"]
+        );
+        assert_eq!(
+            resolve_formula(&curl, "macos", "arm64", Some("monterey")).dependencies,
+            ["brotli", "openssl@3", "armdep"]
+        );
+        assert_eq!(
+            resolve_formula(&curl, "macos", "x86_64", Some("monterey")).dependencies,
+            ["brotli", "openssl@3"]
+        );
+    }
+
+    #[test]
+    fn a_variation_executables_list_replaces_the_commands() {
+        let tool = formula_json(serde_json::json!({
+            "name": "tool",
+            "versions": {"stable": "1.0"},
+            "dependencies": [],
+            "executables": ["tool"],
+            "variations": {
+                "arm64_linux": {
+                    "dependencies": ["openssl@4"],
+                    "executables": ["tool-linux"]
+                }
+            }
+        }));
+        assert_eq!(
+            resolve_formula(&tool, "macos", "arm64", Some("tahoe")).executables,
+            ["tool"]
+        );
+        let linux = resolve_formula(&tool, "linux", "arm64", None);
+        assert_eq!(linux.executables, ["tool-linux"]);
+        assert_eq!(linux.dependencies, ["openssl@4"]);
     }
 }
