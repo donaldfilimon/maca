@@ -13,13 +13,12 @@ supersedes the "Still open" sections of
 ## Delivered
 
 Commits on local `main` since `0.1.0-alpha.2` (`59b1dca`). Nothing is pushed
-or tagged. The evidence table below is for `315404a` through the MSRV build.
-Later commits (`fcb7bb4`, `4ef9d77`, `2a61a27`, `bd42fa9`) are not in that
-table until `./check.sh`, `./scripts/cross-check.sh` and
-`./scripts/linux-vm-check.sh arm64` are run again. `bd42fa9` chooses the host
-cask artifact, fetches a `https://ghcr.io/v2/...` tap bottle as an OCI blob,
-and links declared fonts under the prefix share directory. The live installs
-are in [2026-12-09-live-testing.md](2026-12-09-live-testing.md).
+or tagged. `bd42fa9` chooses the host cask artifact, fetches a
+`https://ghcr.io/v2/...` tap bottle as an OCI blob, and links declared fonts
+under the prefix share directory. `d5681c3` sends a `cask:` spec to Homebrew
+under `--backend auto`. The live installs are in
+[2026-12-09-live-testing.md](2026-12-09-live-testing.md). The gates at
+`6f2252f` are in the evidence table.
 
 - **Text-file placeholder rewrite** (`25fd033`, `src/text_reloc.rs`). The
   `@@HOMEBREW_PREFIX@@`, `@@HOMEBREW_CELLAR@@`, `@@HOMEBREW_REPOSITORY@@` and
@@ -78,6 +77,9 @@ Observed on 2026-12-09 on an Apple M5 Mac (macOS arm64), serialised with
 | `x86_64-apple-darwin` build via `scripts/package-release.sh` | built and packaged (Mach-O x86_64) |
 | `self-update --check --prerelease` then `--prerelease --force` on a *copy* of that binary under Rosetta, against the real `v0.1.0-alpha.2` prerelease | "up to date", then "updated to v0.1.0-alpha.2": the copy's hash changed (`0032d45b...` to `d5e69b37...`), it is still a Mach-O x86_64 executable that runs (`maca 0.1.0-alpha.2`), exactly one `maca-copy.bak.<seconds>` backup remained, and the binary under test was untouched. Emulated on Apple Silicon, not Intel hardware |
 | MSRV build with the updated `Cargo.lock`: `rustup run 1.89.0 cargo build --locked` (rustc 1.89.0, `rustup toolchain install 1.89.0 --profile minimal` was added to this machine for it) | exit 0 |
+| Full `./check.sh` at `6f2252f` (macOS arm64) | exit 0: fmt, clippy `-D warnings`, 186 unit + 39 integration tests, `cargo deny` (advisories, bans, licenses, sources ok), release build, `maca doctor` (10 passed, 1 warning, 0 failures). The warning is that the real prefix `bin` is not on `PATH` |
+| `./scripts/cross-check.sh` at `6f2252f` | exit 0: clippy `-D warnings` for `x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc` (compile only) |
+| `./scripts/linux-vm-check.sh arm64` at `6f2252f` (Ubuntu 24.04, rustc 1.100.1, clean `git archive`) | `check.sh: OK`: 186 unit + 34 integration tests (the macOS-only dmg, pkg and sandbox tests are not compiled there); `maca doctor` 7 passed, 2 warnings, 0 failures (prefix `bin` not on `PATH`, and `patchelf` is not installed in that VM, so no bottle was installed there); packaged `maca-aarch64-unknown-linux-gnu.tar.gz` |
 
 The per-milestone commits (`25fd033`, `157b459`, `a2dd52b`, `241bd3b`,
 `d12b157`) each ran their own tests and `clippy -D warnings` before commit.
