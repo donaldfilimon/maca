@@ -2072,3 +2072,155 @@ fn e2e_cask_pkg_installs_the_payload_only() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_file(&pkg);
 }
+
+/// Bottle tags the test host may pick (see `formula_json_with`).
+#[cfg(unix)]
+fn host_bottle_tags() -> Vec<&'static str> {
+    if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            vec![
+                "arm64_tahoe",
+                "arm64_sequoia",
+                "arm64_sonoma",
+                "arm64_ventura",
+                "arm64_monterey",
+            ]
+        } else {
+            vec!["tahoe", "sequoia", "sonoma", "ventura", "monterey"]
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        vec!["arm64_linux"]
+    } else {
+        vec!["x86_64_linux"]
+    }
+}
+
+/// A loopback tap serving `Formula/hello.rb` at `version`, with a bottle
+/// whose script prints `prints`. `bottle_sha` overrides the declared hash.
+#[cfg(unix)]
+fn serve_tap(version: &str, prints: &str, bottle_sha: Option<&str>) -> String {
+    let bottle = tarball(&[(
+        &format!("hello/{version}/bin/hello"),
+        0o755,
+        &format!("#!/bin/sh\necho {prints} @@HOMEBREW_PREFIX@@\n"),
+    )]);
+    let sha = bottle_sha
+        .map(String::from)
+        .unwrap_or_else(|| sha256(&bottle));
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut routes = HashMap::new();
+    let mut shas = String::new();
+    for tag in host_bottle_tags() {
+        shas.push_str(&format!("    sha256 cellar: :any, {tag}: \"{sha}\"\n"));
+        routes.insert(
+            format!("/bottles/hello-{version}.{tag}.bottle.tar.gz"),
+            bottle.clone(),
+        );
+    }
+    let formula = format!(
+        "class Hello < Formula\n  desc \"Tap hello\"\n  homepage \"https://example.test/hello\"\n  url \"https://example.test/hello-{version}.tar.gz\"\n  sha256 \"{}\"\n\n  bottle do\n    root_url \"{base}/bottles\"\n{shas}  end\n\n  def install\n    bin.install \"hello\"\n  end\nend\n",
+        "a".repeat(64)
+    );
+    routes.insert("/Formula/hello.rb".to_string(), formula.into_bytes());
+    serve_on(listener, routes);
+    base
+}
+
+/// `maca tap add/list/remove`, then install, info, search, upgrade and remove
+/// of a tap formula through a loopback tap; a wrong bottle hash is refused
+/// and leaves nothing.
+#[cfg(unix)]
+#[test]
+fn e2e_tap_add_install_upgrade_and_remove() {
+    let v1 = serve_tap("1.0", "tap-v1", None);
+    let sb = Sandbox::new("tap");
+    let spec = "acme/tools/hello";
+    let ledger = "acme--tools--hello";
+
+    // No tap registered yet: the default GitHub base is not reachable from
+    // here, so list shows nothing and install of an unknown tap fails.
+    assert!(sb.ok(&["tap", "list"]).contains("no taps"));
+    assert!(
+        sb.ok(&["tap", "add", "acme/tools", "--url", &v1])
+            .contains("tapped acme/tools")
+    );
+    assert!(sb.ok(&["tap", "list"]).contains(&v1));
+    let bad = sb.fails(&["tap", "add", "not-a-tap"]);
+    assert!(bad.contains("owner/repo"), "{bad}");
+    let insecure = sb.fails(&["tap", "add", "x/y", "--url", "http://example.com/x"]);
+    assert!(insecure.contains("https"), "{insecure}");
+
+    // info and search read the tap.
+    let info = sb.ok(&["info", spec]);
+    assert!(info.contains("1.0") && info.contains("Tap hello"), "{info}");
+    let found = sb.ok(&["search", "hello", "--backend", "tap"]);
+    assert!(found.contains(spec), "{found}");
+
+    // A bottle whose hash is wrong is refused and leaves nothing behind.
+    let bad_tap = serve_tap("1.0", "tap-bad", Some(&"0".repeat(64)));
+    sb.ok(&["tap", "add", "acme/tools", "--url", &bad_tap]);
+    let text = sb.fails(&["install", spec, "--no-snapshot"]);
+    assert!(text.contains("checksum"), "{text}");
+    assert!(sb.installed_version(ledger).is_none());
+    assert!(!sb.prefix().join("cellar").join(ledger).exists());
+
+    // The good tap installs, runs, and its placeholders are relocated.
+    sb.ok(&["tap", "add", "acme/tools", "--url", &v1]);
+    let text = sb.ok(&["install", spec, "--no-snapshot"]);
+    assert!(text.contains("installed 1 package"), "{text}");
+    assert_eq!(
+        sb.exec("hello"),
+        format!("tap-v1 {}", sb.prefix().display())
+    );
+    assert_eq!(sb.installed_version(ledger).as_deref(), Some("1.0"));
+    assert!(sb.ok(&["list"]).contains(ledger));
+
+    // A requested version the tap does not publish is refused.
+    let text = sb.fails(&[
+        "install",
+        spec,
+        "--version",
+        "0.9",
+        "--no-snapshot",
+        "--backend",
+        "tap",
+    ]);
+    assert!(text.contains("publishes"), "{text}");
+
+    // Re-pointing the tap at a newer formula makes `upgrade` pick it up.
+    let v2 = serve_tap("2.0", "tap-v2", None);
+    sb.ok(&["tap", "add", "acme/tools", "--url", &v2]);
+    let text = sb.ok(&["upgrade", "--no-snapshot"]);
+    assert!(text.contains("2.0"), "{text}");
+    assert_eq!(
+        sb.exec("hello"),
+        format!("tap-v2 {}", sb.prefix().display())
+    );
+    assert_eq!(sb.installed_version(ledger).as_deref(), Some("2.0"));
+
+    // Remove the package, then the tap.
+    sb.ok(&["remove", ledger, "--no-snapshot"]);
+    assert!(sb.installed_version(ledger).is_none());
+    assert!(sb.ok(&["tap", "remove", "acme/tools"]).contains("untapped"));
+    sb.fails(&["tap", "remove", "acme/tools"]);
+    assert!(sb.ok(&["tap", "list"]).contains("no taps"));
+}
+
+/// A tap formula using a construct the reader cannot express is refused by
+/// name, not guessed.
+#[cfg(unix)]
+#[test]
+fn e2e_tap_refuses_formulae_it_cannot_read() {
+    let formula =
+        "class Odd < Formula\n  url \"https://example.test/odd-#{version}.tar.gz\"\nend\n";
+    let mut routes = HashMap::new();
+    routes.insert("/Formula/odd.rb".to_string(), formula.as_bytes().to_vec());
+    let base = serve(routes);
+    let sb = Sandbox::new("tap-odd");
+    sb.ok(&["tap", "add", "acme/tools", "--url", &base]);
+    let text = sb.fails(&["install", "acme/tools/odd", "--no-snapshot"]);
+    assert!(text.contains("not a plain string"), "{text}");
+    let text = sb.fails(&["install", "acme/tools/missing", "--no-snapshot"]);
+    assert!(text.contains("not found"), "{text}");
+}

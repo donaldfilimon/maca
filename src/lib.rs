@@ -24,6 +24,7 @@ pub mod selfupdate;
 pub mod snapshot;
 pub mod source;
 pub mod state;
+pub mod tap;
 pub mod text_reloc;
 pub mod tui;
 pub mod upgrade;

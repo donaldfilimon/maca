@@ -63,6 +63,11 @@ pub fn suggest_backend(spec: &str) -> Option<&'static str> {
     if spec.starts_with("http://") || spec.starts_with("https://") || spec.contains("--") {
         return None;
     }
+    // Three parts, `owner/repo/formula`, are a tap formula; two are a GitHub
+    // repository.
+    if spec.matches('/').count() == 2 && crate::tap::TapSpec::parse(spec).is_some() {
+        return Some("tap");
+    }
     match spec.split_once('/') {
         Some((owner, repo))
             if !owner.is_empty()
@@ -336,6 +341,14 @@ mod tests {
     use crate::snapshot::SnapshotPackage;
     use std::path::PathBuf;
 
+    #[test]
+    fn three_part_specs_are_tap_formulae_and_two_part_ones_are_github() {
+        assert_eq!(suggest_backend("acme/tools/hello"), Some("tap"));
+        assert_eq!(suggest_backend("acme/tool"), Some("github"));
+        assert_eq!(suggest_backend("a/b/c/d"), None);
+        assert_eq!(suggest_backend("acme--tools--hello"), None);
+    }
+
     fn pkg(name: &str, backend: &str, description: &str) -> Package {
         Package {
             name: name.into(),
@@ -414,12 +427,13 @@ mod tests {
     }
 
     #[test]
-    fn suggest_backend_knows_aqua_and_github_only() {
+    fn suggest_backend_knows_aqua_github_and_tap() {
         assert_eq!(suggest_backend("aqua:jq"), Some("aqua"));
         assert_eq!(suggest_backend("cli/cli"), Some("github"));
         assert_eq!(suggest_backend("cli--cli"), None);
         assert_eq!(suggest_backend("jq"), None);
-        assert_eq!(suggest_backend("a/b/c"), None);
+        // Three parts are a tap formula, never a GitHub repository.
+        assert_eq!(suggest_backend("a/b/c"), Some("tap"));
         assert_eq!(suggest_backend(""), None);
         assert_eq!(suggest_backend("has space/repo"), None);
     }

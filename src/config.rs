@@ -240,6 +240,10 @@ pub fn installed_path() -> PathBuf {
     data_dir().join("installed.json")
 }
 
+pub fn taps_path() -> PathBuf {
+    data_dir().join("taps.json")
+}
+
 pub fn custom_registry_path() -> PathBuf {
     data_dir().join("custom-registry.json")
 }

@@ -308,6 +308,7 @@ fn runtime_deps(formula: &Formula) -> Vec<String> {
 /// Everything after a keg exists on disk: the `opt/` link, Mach-O, ELF and
 /// text-file relocation, `bin/` and `share/` links, and the ledger record.
 fn finish_keg(
+    backend: &str,
     name: &str,
     version: &str,
     keg: &std::path::Path,
@@ -343,7 +344,7 @@ fn finish_keg(
     }
     let linked = install::link_bins(keg, executables, &opts.prefix)?;
     let _ = install::link_share(keg, &opts.prefix);
-    let mut record = state::record_with_kind(name, version, "brew", keg.to_path_buf(), opts.kind);
+    let mut record = state::record_with_kind(name, version, backend, keg.to_path_buf(), opts.kind);
     record.depends_on = depends_on;
     state::upsert_record(record)?;
     Ok(linked)
@@ -371,12 +372,70 @@ fn unwind_failed_keg(prefix: &std::path::Path, name: &str, keg: &std::path::Path
     }
 }
 
+/// A formula served by a tap instead of homebrew/core (see `crate::tap`).
+#[derive(Debug, Clone)]
+struct TapOverride {
+    /// Name the package is recorded under (`owner--repo--formula`).
+    ledger_name: String,
+    /// The formula's own name: the directory inside its bottles.
+    base_name: String,
+    /// The formula in the shape of Homebrew's JSON API.
+    json: serde_json::Value,
+}
+
 #[derive(Debug, Default)]
-pub struct BrewBackend;
+pub struct BrewBackend {
+    tap: Option<TapOverride>,
+}
 
 impl BrewBackend {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// A backend that serves `ledger_name` from a tap's formula `json`;
+    /// every other formula (its dependencies) still comes from
+    /// homebrew/core.
+    pub(crate) fn with_tap(
+        ledger_name: &str,
+        base_name: &str,
+        json: serde_json::Value,
+    ) -> Result<Self> {
+        serde_json::from_value::<Formula>(json.clone())
+            .map_err(|e| Error::Unsupported(format!("tap formula {base_name} is unusable: {e}")))?;
+        Ok(Self {
+            tap: Some(TapOverride {
+                ledger_name: ledger_name.to_string(),
+                base_name: base_name.to_string(),
+                json,
+            }),
+        })
+    }
+
+    fn tap_for(&self, name: &str) -> Option<&TapOverride> {
+        self.tap.as_ref().filter(|t| t.ledger_name == name)
+    }
+
+    /// The ledger backend a package installed by this run is recorded under.
+    fn backend_tag(&self, name: &str) -> &'static str {
+        if self.tap_for(name).is_some() {
+            "tap"
+        } else {
+            "brew"
+        }
+    }
+
+    /// Install the tap's formula (and its homebrew/core dependencies).
+    pub(crate) async fn install_tap_formula(
+        &self,
+        opts: &InstallOptions,
+    ) -> Result<InstallOutcome> {
+        let Some(tap) = &self.tap else {
+            return Err(Error::Unsupported("no tap formula to install".into()));
+        };
+        let mut visited = Vec::new();
+        self.install_with_deps(&tap.ledger_name, opts, &mut visited)
+            .await
     }
 
     async fn cached_index(&self) -> Result<Vec<u8>> {
@@ -423,6 +482,10 @@ impl BrewBackend {
         let normalized = name.trim().to_ascii_lowercase();
         if normalized.is_empty() {
             return Err(Error::NotFound("empty formula name".into()));
+        }
+        if let Some(tap) = self.tap_for(&normalized) {
+            return serde_json::from_value(tap.json.clone())
+                .map_err(|e| Error::Network(format!("decoding tap formula {normalized}: {e}")));
         }
         let url = format!("{}/{normalized}.json", formula_api());
         let data = install::download(&url).await.map_err(|e| match e {
@@ -579,7 +642,7 @@ impl BrewBackend {
         let plan = InstallPlan {
             name: f.name.clone(),
             version: f.versions.stable.clone(),
-            backend: "brew".into(),
+            backend: self.backend_tag(&f.name).into(),
             url: file.url.clone(),
             sha256: Some(file.sha256.clone()),
             note: Some(format!("bottle key `{key}`")),
@@ -838,6 +901,7 @@ impl BrewBackend {
         let built = source::build(system, &source_dir, dest, opts.jobs.max(1))?;
         tracing::info!("{} built via {}", formula.name, built.build_system);
         finish_keg(
+            self.backend_tag(&formula.name),
             &formula.name,
             version,
             dest,
@@ -940,15 +1004,35 @@ impl BrewBackend {
                 linked_bins: vec![],
             });
         }
-        // Anonymous GHCR token for OCI blob download.
-        let token = ghcr_anonymous_token(&plan.name).await?;
-        let bytes = install::download_with_bearer(&plan.url, Some(&token)).await?;
+        // homebrew/core bottles are OCI blobs behind an anonymous GHCR
+        // token; a tap's bottles are plain files at its own root_url, and
+        // the directory inside them is the formula's own name.
+        let (bytes, archive_name) = match self.tap_for(&plan.name) {
+            Some(tap) => (
+                install::download_with_bearer(&plan.url, None).await?,
+                tap.base_name.clone(),
+            ),
+            None => {
+                let token = ghcr_anonymous_token(&plan.name).await?;
+                (
+                    install::download_with_bearer(&plan.url, Some(&token)).await?,
+                    plan.name.clone(),
+                )
+            }
+        };
         install::verify_sha256(&plan.name, &bytes, Some(&expected_sha))?;
         let dest = opts.keg_root().join(&plan.name).join(&plan.version);
         let keg_existed = dest.exists();
         // Extraction is staged, so a failure here leaves nothing at `dest`.
-        let cellar = install::extract_bottle(&plan.name, &plan.version, &bytes, &opts.keg_root())?;
+        let cellar = install::extract_bottle_named(
+            &plan.name,
+            &archive_name,
+            &plan.version,
+            &bytes,
+            &opts.keg_root(),
+        )?;
         let linked = match finish_keg(
+            self.backend_tag(&plan.name),
             &plan.name,
             &plan.version,
             &cellar,
@@ -963,9 +1047,9 @@ impl BrewBackend {
             }
         };
         Ok(InstallOutcome {
+            backend: self.backend_tag(&plan.name).into(),
             name: plan.name,
             version: plan.version,
-            backend: "brew".into(),
             cellar_path: cellar,
             linked_bins: linked,
         })

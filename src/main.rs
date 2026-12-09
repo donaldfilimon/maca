@@ -148,6 +148,13 @@ enum Commands {
         #[command(subcommand)]
         action: CustomCommands,
     },
+    /// Manage third-party Homebrew taps (`owner/repo`, the GitHub repository
+    /// `owner/homebrew-repo`). Install from one with
+    /// `maca install owner/repo/formula`.
+    Tap {
+        #[command(subcommand)]
+        action: TapCommands,
+    },
     /// Health check: prefix, toolchain, network, symlinks.
     Doctor,
     /// Output shell environment exports for eval.
@@ -246,6 +253,24 @@ enum Commands {
     },
     /// Report binaries claimed by more than one installed package.
     Conflicts,
+}
+
+#[derive(Debug, Subcommand)]
+enum TapCommands {
+    /// Register a tap. Its formulae are read from the GitHub repository
+    /// `owner/homebrew-repo` unless `--url` names another base (https, or
+    /// loopback http) holding `Formula/<name>.rb`.
+    Add {
+        /// Tap name, `owner/repo`.
+        name: String,
+        /// Base URL formulae are read from.
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// List registered taps.
+    List,
+    /// Unregister a tap. Packages already installed from it stay installed.
+    Remove { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -559,6 +584,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => cmd_self_update(check, force, prerelease).await,
         Commands::Snapshot { action } => cmd_snapshot(&ctx, action),
         Commands::Custom { action } => cmd_custom(&ctx, action),
+        Commands::Tap { action } => cmd_tap(action),
         Commands::Group { action } => cmd_group(&ctx, action).await,
         Commands::Lock => cmd_lock(&ctx),
         Commands::Sync { dry_run, prune } => cmd_sync(&ctx, dry_run, prune).await,
@@ -592,6 +618,7 @@ async fn cmd_search(ctx: &Ctx, query: &str, limit: usize, json: bool) -> Result<
                     .await?
             }
             BackendKind::Aqua => maca::aqua::AquaBackend::new().search(query, limit).await?,
+            BackendKind::Tap => maca::tap::TapBackend::new().search(query, limit).await?,
             BackendKind::Auto => unreachable!(),
         }
     };
@@ -656,7 +683,11 @@ async fn info_one(ctx: &Ctx, package: &str) -> Result<maca::backend::Package> {
         }
         BackendKind::Github => maca::github::GithubBackend::new().info(package).await,
         BackendKind::Aqua => maca::aqua::AquaBackend::new().info(package).await,
+        BackendKind::Tap => maca::tap::TapBackend::new().info(package).await,
         BackendKind::Auto => {
+            if maca::insight::suggest_backend(package) == Some("tap") {
+                return maca::tap::TapBackend::new().info(package).await;
+            }
             // Fallback order intentionally differs from `backend::auto_install`:
             // winget is tried before github/aqua here.
             let reg = Registry::load_merged(&ctx.custom_registry_urls).await?;
@@ -1313,6 +1344,37 @@ fn cmd_clean(ctx: &Ctx, all: bool, keep_snapshots: usize) -> Result<()> {
     };
     println!("clean complete: {human_size} reclaimed");
     Ok(())
+}
+
+fn cmd_tap(action: TapCommands) -> Result<()> {
+    match action {
+        TapCommands::Add { name, url } => {
+            let entry = maca::tap::add(&name, url.as_deref())?;
+            println!("tapped {} ({})", entry.name, entry.url);
+            Ok(())
+        }
+        TapCommands::List => {
+            let taps = maca::tap::load()?;
+            if taps.is_empty() {
+                println!("no taps");
+                println!("taps file: {}", config::taps_path().display());
+                return Ok(());
+            }
+            println!("{:<32} URL", "TAP");
+            for t in &taps {
+                println!("{:<32} {}", t.name, t.url);
+            }
+            Ok(())
+        }
+        TapCommands::Remove { name } => {
+            if maca::tap::remove(&name)? {
+                println!("untapped {name}");
+                Ok(())
+            } else {
+                Err(Error::NotFound(format!("tap '{name}' is not registered")))
+            }
+        }
+    }
 }
 
 fn cmd_custom(ctx: &Ctx, action: CustomCommands) -> Result<()> {

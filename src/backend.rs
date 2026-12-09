@@ -17,6 +17,8 @@ pub enum BackendKind {
     Custom,
     Github,
     Aqua,
+    /// Third-party Homebrew taps, addressed as `owner/repo/formula`.
+    Tap,
 }
 
 impl BackendKind {
@@ -28,6 +30,7 @@ impl BackendKind {
             Self::Custom => "custom",
             Self::Github => "github",
             Self::Aqua => "aqua",
+            Self::Tap => "tap",
         }
     }
 
@@ -38,6 +41,7 @@ impl BackendKind {
             "custom" => Self::Custom,
             "github" => Self::Github,
             "aqua" => Self::Aqua,
+            "tap" => Self::Tap,
             _ => Self::Auto,
         }
     }
@@ -296,6 +300,7 @@ pub async fn latest_version(backend: &str, name: &str) -> Result<String> {
                 .await;
         }
         "aqua" => return aqua::AquaBackend::new().latest_release_version(name).await,
+        "tap" => return crate::tap::TapBackend::new().latest_version(name).await,
         other => {
             return Err(crate::Error::Unsupported(format!(
                 "unknown backend '{other}' in ledger"
@@ -348,7 +353,8 @@ pub async fn search_all(query: &str, limit: usize) -> Vec<Package> {
     let winget = winget::WingetBackend::new();
     let github = github::GithubBackend::new();
     let aqua = aqua::AquaBackend::new();
-    let (custom_res, brew_res, winget_res, github_res, aqua_res) = tokio::join!(
+    let tap = crate::tap::TapBackend::new();
+    let (custom_res, brew_res, winget_res, github_res, aqua_res, tap_res) = tokio::join!(
         async {
             match custom_reg {
                 Some(reg) => CustomBackend::new(reg).search(query, limit),
@@ -359,9 +365,12 @@ pub async fn search_all(query: &str, limit: usize) -> Vec<Package> {
         winget.search(query, limit),
         github.search(query, limit),
         aqua.search(query, limit),
+        tap.search(query, limit),
     );
     let mut all = Vec::new();
-    for result in [custom_res, brew_res, winget_res, github_res, aqua_res] {
+    for result in [
+        custom_res, brew_res, winget_res, github_res, aqua_res, tap_res,
+    ] {
         match result {
             Ok(mut pkgs) => all.append(&mut pkgs),
             Err(e) => tracing::warn!("backend search: {e}"),
@@ -379,10 +388,17 @@ pub async fn install_with_backend(
     name: &str,
     opts: &InstallOptions,
 ) -> Result<InstallOutcome> {
-    if let Some(existing) = state::installed_elsewhere(name, &config::cellar_dir(&opts.prefix))? {
-        return Err(state::elsewhere_error(name, &existing));
-    }
     let kind = BackendKind::from_str_lossy(backend);
+    // A tap formula is recorded under its ledger name, not the spec.
+    let recorded = match kind {
+        BackendKind::Tap => crate::tap::ledger_name(name).unwrap_or_else(|| name.to_string()),
+        _ => name.to_string(),
+    };
+    if let Some(existing) =
+        state::installed_elsewhere(&recorded, &config::cellar_dir(&opts.prefix))?
+    {
+        return Err(state::elsewhere_error(&recorded, &existing));
+    }
     // A requested version under `auto` has nowhere to go: falling through
     // could install a different backend's current version, and the caller
     // would have no way to tell the request was ignored.
@@ -402,11 +418,16 @@ pub async fn install_with_backend(
         }
         BackendKind::Github => github::GithubBackend::new().install(name, opts).await,
         BackendKind::Aqua => aqua::AquaBackend::new().install(name, opts).await,
+        BackendKind::Tap => crate::tap::TapBackend::new().install(name, opts).await,
         BackendKind::Auto => auto_install(name, opts).await,
     }
 }
 
 async fn auto_install(name: &str, opts: &InstallOptions) -> Result<InstallOutcome> {
+    // `owner/repo/formula` can only be a tap formula.
+    if insight::suggest_backend(name) == Some("tap") {
+        return crate::tap::TapBackend::new().install(name, opts).await;
+    }
     if let Ok(reg) = custom::Registry::load_configured().await {
         let custom_backend = custom::CustomBackend::new(reg);
         if custom_backend.plan(name).is_ok() {

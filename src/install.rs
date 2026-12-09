@@ -216,7 +216,21 @@ pub fn extract_bottle(
     bytes: &[u8],
     cellar_root: &Path,
 ) -> Result<PathBuf> {
+    extract_bottle_named(name, name, version, bytes, cellar_root)
+}
+
+/// Like [`extract_bottle`] for a bottle whose archive directory
+/// (`<archive_name>/<version>/...`) is not the name the package is recorded
+/// under: a tap formula `owner--repo--tool` ships a `tool/<version>/` tree.
+pub fn extract_bottle_named(
+    name: &str,
+    archive_name: &str,
+    version: &str,
+    bytes: &[u8],
+    cellar_root: &Path,
+) -> Result<PathBuf> {
     require_component("package name", name)?;
+    require_component("package name", archive_name)?;
     require_component("version", version)?;
     let dest = cellar_root.join(name).join(version);
     if dest.exists() {
@@ -225,10 +239,10 @@ pub fn extract_bottle(
     // Bottle layout is `<name>/<version>/...` inside the archive.
     let staging = Staging::new(cellar_root, name, version)?;
     unpack_tar_gz(name, bytes, &staging.0)?;
-    let staged = staging.0.join(name).join(version);
+    let staged = staging.0.join(archive_name).join(version);
     if !staged.is_dir() {
         return Err(Error::Other(anyhow::anyhow!(
-            "bottle for {name} did not contain {name}/{version} at expected path"
+            "bottle for {name} did not contain {archive_name}/{version} at expected path"
         )));
     }
     move_into_place(name, &staged, &dest)
