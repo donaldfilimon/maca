@@ -29,6 +29,7 @@ pub mod state;
 pub mod tap;
 pub mod text_reloc;
 pub mod tui;
+pub mod tui_theme;
 pub mod upgrade;
 pub mod winget;
 

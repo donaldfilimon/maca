@@ -43,6 +43,7 @@ use crate::backend::Package;
 use crate::group::{Group, Kind};
 use crate::snapshot;
 use crate::state::{self, Ledger};
+use crate::tui_theme::th;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -217,8 +218,8 @@ impl App {
         let tx = self.tx.clone();
         tracing::info!("TUI search started: {query}");
         tokio::spawn(async move {
+            // `search_all` already orders by `insight::rank_packages`.
             let results = crate::backend::search_all(&query, 25).await;
-            let results = crate::insight::rank_packages(&query, results);
             tracing::info!("TUI search finished: {} results", results.len());
             let _ = tx.send(results);
         });
@@ -227,6 +228,7 @@ impl App {
 
 /// Run the TUI. Returns when the user quits.
 pub async fn run(prefix: std::path::PathBuf) -> Result<()> {
+    crate::tui_theme::init(crate::tui_theme::Theme::from_env().map_err(crate::Error::Config)?);
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     stdout.execute(EnterAlternateScreen)?;
@@ -613,18 +615,12 @@ async fn install_group(prefix: &std::path::Path, group: &Group, status: &mut Str
     };
 }
 
-const INK: Color = Color::Rgb(10, 14, 16);
-const PANEL: Color = Color::Rgb(18, 26, 30);
-const LINE: Color = Color::Rgb(58, 82, 74);
-const AMBER: Color = Color::Rgb(232, 168, 74);
-const MINT: Color = Color::Rgb(125, 206, 160);
-const CLAY: Color = Color::Rgb(212, 120, 90);
-const FOG: Color = Color::Rgb(154, 167, 162);
-const PAPER: Color = Color::Rgb(231, 239, 233);
-const SELECT: Color = Color::Rgb(46, 74, 64);
+// Theme colors live in crate::tui_theme; `th()` resolves the active preset
+// palette installed by run() from MACA_TUI_THEME / MACA_TUI_ACCENT / NO_COLOR.
+// The `maca` preset reproduces the original hard-coded values exactly.
 
 fn draw(f: &mut ratatui::Frame, app: &App) {
-    f.render_widget(Fill::new(" ").style(Style::new().bg(INK)), f.area());
+    f.render_widget(Fill::new(" ").style(Style::new().bg(th().ink)), f.area());
     let area = frame_area(f.area());
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -670,19 +666,19 @@ fn shell() -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(LINE))
-        .style(Style::new().bg(PANEL).fg(PAPER))
+        .border_style(Style::new().fg(th().line))
+        .style(Style::new().bg(th().panel).fg(th().paper))
         .padding(Padding::horizontal(1))
 }
 
 fn panel(title: &str) -> Block<'static> {
     shell()
         .title(format!(" {title} "))
-        .title_style(Style::new().fg(AMBER).add_modifier(Modifier::BOLD))
+        .title_style(Style::new().fg(th().amber).add_modifier(Modifier::BOLD))
 }
 
 fn on_panel(text: impl Into<String>, color: Color) -> Span<'static> {
-    Span::styled(text.into(), Style::new().fg(color).bg(PANEL))
+    Span::styled(text.into(), Style::new().fg(color).bg(th().panel))
 }
 
 fn on_panel_bold(text: impl Into<String>, color: Color) -> Span<'static> {
@@ -690,7 +686,7 @@ fn on_panel_bold(text: impl Into<String>, color: Color) -> Span<'static> {
         text.into(),
         Style::new()
             .fg(color)
-            .bg(PANEL)
+            .bg(th().panel)
             .add_modifier(Modifier::BOLD),
     )
 }
@@ -714,8 +710,8 @@ fn draw_header(f: &mut ratatui::Frame, app: &App, area: Rect) {
     let tabs = Tabs::new(titles)
         .select(Tab::ALL.iter().position(|tab| *tab == app.tab).unwrap_or(0))
         .highlight_style(Style::new())
-        .divider(on_panel("  ", LINE))
-        .style(Style::new().bg(PANEL).fg(FOG));
+        .divider(on_panel("  ", th().line))
+        .style(Style::new().bg(th().panel).fg(th().fog));
     f.render_widget(tabs, rows[1]);
 }
 
@@ -748,9 +744,9 @@ fn masthead(app: &App, width: u16) -> Line<'static> {
         right
     };
     Line::from(vec![
-        on_panel_bold(left, AMBER),
-        on_panel(" ".repeat(gap.max(1)), FOG),
-        on_panel(right, FOG),
+        on_panel_bold(left, th().amber),
+        on_panel(" ".repeat(gap.max(1)), th().fog),
+        on_panel(right, th().fog),
     ])
 }
 
@@ -761,16 +757,19 @@ fn tab_label(tab: Tab, selected: bool) -> Line<'static> {
         Tab::Groups => "3",
         Tab::Snapshots => "4",
     };
-    let chip = if selected { AMBER } else { LINE };
+    let chip = if selected { th().amber } else { th().line };
     let name = if selected {
-        on_panel_bold(format!(" {} ", tab.title()), AMBER)
+        on_panel_bold(format!(" {} ", tab.title()), th().amber)
     } else {
-        on_panel(format!(" {} ", tab.title()), FOG)
+        on_panel(format!(" {} ", tab.title()), th().fog)
     };
     Line::from(vec![
         Span::styled(
             format!(" {index} "),
-            Style::new().fg(INK).bg(chip).add_modifier(Modifier::BOLD),
+            Style::new()
+                .fg(th().ink)
+                .bg(chip)
+                .add_modifier(Modifier::BOLD),
         ),
         name,
     ])
@@ -815,13 +814,16 @@ fn keycaps(hints: &[(&str, &str)]) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     for (index, (key, label)) in hints.iter().enumerate() {
         if index > 0 {
-            spans.push(on_panel("  ", FOG));
+            spans.push(on_panel("  ", th().fog));
         }
         spans.push(Span::styled(
             format!(" {key} "),
-            Style::new().fg(INK).bg(AMBER).add_modifier(Modifier::BOLD),
+            Style::new()
+                .fg(th().ink)
+                .bg(th().amber)
+                .add_modifier(Modifier::BOLD),
         ));
-        spans.push(on_panel(format!(" {label}"), FOG));
+        spans.push(on_panel(format!(" {label}"), th().fog));
     }
     spans
 }
@@ -830,10 +832,10 @@ fn draw_query(f: &mut ratatui::Frame, app: &App) {
     let area = centered_rect(62, 5, f.area());
     f.render_widget(Clear, area);
     let lines = vec![
-        Line::from(on_panel_bold(format!("❯ {}", app.search_input), PAPER)),
-        Line::from(on_panel("enter runs    esc cancels", FOG)),
+        Line::from(on_panel_bold(format!("❯ {}", app.search_input), th().paper)),
+        Line::from(on_panel("enter runs    esc cancels", th().fog)),
     ];
-    let block = panel("search").border_style(Style::new().fg(AMBER));
+    let block = panel("search").border_style(Style::new().fg(th().amber));
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -860,11 +862,11 @@ fn status_color(status: &str) -> Color {
         || lower.contains("unreadable")
         || lower.contains("busy")
     {
-        CLAY
+        th().clay
     } else if lower.contains("searching") {
-        AMBER
+        th().amber
     } else {
-        MINT
+        th().mint
     }
 }
 
@@ -909,7 +911,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                 field("backend", &package.backend),
                 field("home", &package.homepage),
                 Line::from(""),
-                Line::from(on_panel(package.description, PAPER)),
+                Line::from(on_panel(package.description, th().paper)),
             ],
             None => quiet(if app.search_input.is_empty() {
                 "Press / to search"
@@ -922,18 +924,18 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                 let mut lines = vec![
                     headline(&group.name),
                     rule(),
-                    Line::from(on_panel(group.description, PAPER)),
-                    Line::from(on_panel("members", FOG)),
+                    Line::from(on_panel(group.description, th().paper)),
+                    Line::from(on_panel("members", th().fog)),
                 ];
                 if group.packages.is_empty() {
-                    lines.push(Line::from(on_panel("  none", FOG)));
+                    lines.push(Line::from(on_panel("  none", th().fog)));
                 } else {
                     for entry in &group.packages {
                         let label = match &entry.version {
                             Some(version) => format!("{}  {version}", entry.name),
                             None => entry.name.clone(),
                         };
-                        lines.push(Line::from(on_panel(format!("  {label}"), PAPER)));
+                        lines.push(Line::from(on_panel(format!("  {label}"), th().paper)));
                     }
                 }
                 lines
@@ -953,7 +955,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                         lines.push(Line::from(""));
                         lines.push(Line::from(on_panel(
                             snapshot_change_summary(older, snap),
-                            FOG,
+                            th().fog,
                         )));
                     }
                     lines
@@ -966,34 +968,39 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
 }
 
 fn headline(text: &str) -> Line<'static> {
-    Line::from(on_panel_bold(text.to_string(), AMBER))
+    Line::from(on_panel_bold(text.to_string(), th().amber))
 }
 
 fn rule() -> Line<'static> {
-    Line::from(on_panel("────────", LINE))
+    Line::from(on_panel("────────", th().line))
 }
 
 fn field(label: &str, value: &str) -> Line<'static> {
     Line::from(vec![
-        on_panel(format!("{label:<8} "), FOG),
-        on_panel(value.to_string(), PAPER),
+        on_panel(format!("{label:<8} "), th().fog),
+        on_panel(value.to_string(), th().paper),
     ])
 }
 
 fn quiet(text: &str) -> Vec<Line<'static>> {
-    vec![Line::from(on_panel(text.to_string(), FOG))]
+    vec![Line::from(on_panel(text.to_string(), th().fog))]
 }
 
 fn draw_overlay(f: &mut ratatui::Frame, app: &App) {
     let (title, lines, border, height) = match app.overlay {
-        Overlay::Help => ("help", help_lines(), AMBER, 14),
+        Overlay::Help => ("help", help_lines(), th().amber, 14),
         Overlay::ConfirmRemove(index) => {
             let name = app
                 .visible_installed()
                 .get(index)
                 .map(|record| record.name.clone())
                 .unwrap_or_else(|| "package".into());
-            ("remove", confirm_lines(&format!("Remove {name}?")), CLAY, 8)
+            (
+                "remove",
+                confirm_lines(&format!("Remove {name}?")),
+                th().clay,
+                8,
+            )
         }
         Overlay::ConfirmRestore(index) => {
             let id = app
@@ -1001,7 +1008,12 @@ fn draw_overlay(f: &mut ratatui::Frame, app: &App) {
                 .get(index)
                 .map(|snap| snap.id.clone())
                 .unwrap_or_else(|| "snapshot".into());
-            ("restore", confirm_lines(&format!("Restore {id}?")), CLAY, 8)
+            (
+                "restore",
+                confirm_lines(&format!("Restore {id}?")),
+                th().clay,
+                8,
+            )
         }
         Overlay::None => return,
     };
@@ -1015,10 +1027,10 @@ fn draw_overlay(f: &mut ratatui::Frame, app: &App) {
 
 fn help_lines() -> Vec<Line<'static>> {
     vec![
-        Line::from(on_panel_bold("navigate", AMBER)),
+        Line::from(on_panel_bold("navigate", th().amber)),
         Line::from(keycaps(&[("1-4", "tabs"), ("j/k", "move"), ("q", "quit")])),
         Line::from(""),
-        Line::from(on_panel_bold("act", AMBER)),
+        Line::from(on_panel_bold("act", th().amber)),
         Line::from(keycaps(&[
             ("/", "search"),
             ("i", "install"),
@@ -1035,17 +1047,17 @@ fn help_lines() -> Vec<Line<'static>> {
         Line::from(""),
         Line::from(on_panel(
             "y confirms. n, esc, or q cancels. q does not quit while this overlay is open.",
-            FOG,
+            th().fog,
         )),
     ]
 }
 
 fn confirm_lines(question: &str) -> Vec<Line<'static>> {
     vec![
-        Line::from(on_panel_bold(question.to_string(), PAPER)),
+        Line::from(on_panel_bold(question.to_string(), th().paper)),
         Line::from(""),
         Line::from(keycaps(&[("y", "confirm"), ("n", "cancel")])),
-        Line::from(on_panel("esc or q also cancels", FOG)),
+        Line::from(on_panel("esc or q also cancels", th().fog)),
     ]
 }
 
@@ -1093,20 +1105,20 @@ fn installed_item(record: &state::Record, pinned: bool, width: u16) -> ListItem<
     if room < 36 {
         return ListItem::new(Line::from(on_panel_bold(
             fit(&record.name, room.max(1)),
-            PAPER,
+            th().paper,
         )));
     }
     let mut spans = vec![
-        on_panel_bold(fit(&record.name, 22), PAPER),
-        on_panel("  ", FOG),
-        on_panel(fit(&record.version, 12), MINT),
-        on_panel("  ", FOG),
-        on_panel(fit(&record.backend, 8), FOG),
-        on_panel("  ", FOG),
+        on_panel_bold(fit(&record.name, 22), th().paper),
+        on_panel("  ", th().fog),
+        on_panel(fit(&record.version, 12), th().mint),
+        on_panel("  ", th().fog),
+        on_panel(fit(&record.backend, 8), th().fog),
+        on_panel("  ", th().fog),
         kind_span(record.kind.as_str()),
     ];
     if pinned {
-        spans.push(on_panel_bold("  pin", AMBER));
+        spans.push(on_panel_bold("  pin", th().amber));
     }
     ListItem::new(Line::from(spans))
 }
@@ -1139,18 +1151,18 @@ fn search_item(package: &crate::backend::Package, width: u16) -> ListItem<'stati
     if room < 40 {
         return ListItem::new(Line::from(on_panel_bold(
             fit(&package.name, room.max(1)),
-            PAPER,
+            th().paper,
         )));
     }
     let description_width = room.saturating_sub(46);
     ListItem::new(Line::from(vec![
-        on_panel_bold(fit(&package.name, 22), PAPER),
-        on_panel("  ", FOG),
-        on_panel(fit(&package.version, 10), MINT),
-        on_panel("  ", FOG),
-        on_panel(fit(&package.backend, 8), FOG),
-        on_panel("  ", FOG),
-        on_panel(fit(&package.description, description_width), FOG),
+        on_panel_bold(fit(&package.name, 22), th().paper),
+        on_panel("  ", th().fog),
+        on_panel(fit(&package.version, 10), th().mint),
+        on_panel("  ", th().fog),
+        on_panel(fit(&package.backend, 8), th().fog),
+        on_panel("  ", th().fog),
+        on_panel(fit(&package.description, description_width), th().fog),
     ]))
 }
 
@@ -1164,8 +1176,8 @@ fn draw_groups(f: &mut ratatui::Frame, app: &App, area: Rect) {
         .iter()
         .map(|group| {
             ListItem::new(Line::from(vec![
-                on_panel_bold(fit(&group.name, 22), PAPER),
-                on_panel(format!("  {} packages", group.packages.len()), FOG),
+                on_panel_bold(fit(&group.name, 22), th().paper),
+                on_panel(format!("  {} packages", group.packages.len()), th().fog),
             ]))
         })
         .collect();
@@ -1182,9 +1194,9 @@ fn draw_snapshots(f: &mut ratatui::Frame, app: &App, area: Rect) {
         .iter()
         .map(|snap| {
             ListItem::new(Line::from(vec![
-                on_panel_bold(fit(&snap.id, 26), PAPER),
-                on_panel(format!("  {:>3}", snap.packages.len()), MINT),
-                on_panel(format!("  {}", fit(&snap.reason, 24)), FOG),
+                on_panel_bold(fit(&snap.id, 26), th().paper),
+                on_panel(format!("  {:>3}", snap.packages.len()), th().mint),
+                on_panel(format!("  {}", fit(&snap.reason, 24)), th().fog),
             ]))
         })
         .collect();
@@ -1200,12 +1212,12 @@ fn render_list(
 ) {
     let list = List::new(items)
         .block(panel(title))
-        .style(Style::new().bg(PANEL).fg(PAPER))
-        .highlight_symbol(on_panel_bold("❯ ", AMBER))
+        .style(Style::new().bg(th().panel).fg(th().paper))
+        .highlight_symbol(on_panel_bold("❯ ", th().amber))
         .highlight_style(
             Style::new()
-                .bg(SELECT)
-                .fg(PAPER)
+                .bg(th().select)
+                .fg(th().paper)
                 .add_modifier(Modifier::BOLD),
         )
         .highlight_spacing(HighlightSpacing::Always);
@@ -1213,21 +1225,24 @@ fn render_list(
 }
 
 fn draw_empty(f: &mut ratatui::Frame, area: Rect, title: &str, message: &str) {
-    let paragraph = Paragraph::new(on_panel(message.to_string(), FOG)).block(panel(title));
+    let paragraph = Paragraph::new(on_panel(message.to_string(), th().fog)).block(panel(title));
     f.render_widget(paragraph, area);
 }
 
 fn kind_span(kind: &str) -> Span<'static> {
     let color = match kind {
-        "app" => AMBER,
-        "cli" => MINT,
-        "library" => Color::Rgb(126, 168, 214),
-        "plugin" => Color::Rgb(186, 152, 214),
-        _ => FOG,
+        "app" => th().amber,
+        "cli" => th().mint,
+        "library" => th().library,
+        "plugin" => th().plugin,
+        _ => th().fog,
     };
     Span::styled(
         format!(" {kind} "),
-        Style::new().fg(INK).bg(color).add_modifier(Modifier::BOLD),
+        Style::new()
+            .fg(th().ink)
+            .bg(color)
+            .add_modifier(Modifier::BOLD),
     )
 }
 
